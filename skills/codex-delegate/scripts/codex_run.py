@@ -10,6 +10,7 @@ import math
 import os
 from pathlib import Path
 import re
+import select
 import shutil
 import signal
 import subprocess
@@ -18,6 +19,7 @@ import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 import uuid
+from xml.sax.saxutils import escape as xml_escape, quoteattr as xml_quoteattr
 
 ANSI_ESCAPE_RE = re.compile(r"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
 DEFAULT_MAX_INLINE_BYTES = 8192
@@ -313,11 +315,22 @@ def is_pid_alive(pid: int) -> bool:
         return False
     try:
         os.kill(pid, 0)
-        return True
     except ProcessLookupError:
         return False
     except PermissionError:
         return True
+    stat_file = Path(f"/proc/{pid}/stat")
+    if stat_file.is_file():
+        try:
+            stat_text = stat_file.read_text(encoding="utf-8")
+            rparen = stat_text.rfind(")")
+            if rparen != -1:
+                rest = stat_text[rparen + 1 :].split()
+                if rest and rest[0] == "Z":
+                    return False
+        except OSError:
+            pass
+    return True
 
 
 def prune_run_cache(runs_dir: Path, *, preserve_run_id: str) -> None:
@@ -540,6 +553,204 @@ def read_prompt_input(args: argparse.Namespace, home: Path) -> str:
     return text
 
 
+def read_optional_prompt_input(args: argparse.Namespace, home: Path) -> Optional[str]:
+    prompt_str = getattr(args, "prompt", None)
+    prompt_file = getattr(args, "prompt_file", None)
+    stdin_marker = getattr(args, "stdin_marker", None)
+
+    if stdin_marker is not None and stdin_marker != "-":
+        raise ValueError(
+            f"Unexpected positional prompt {stdin_marker!r}. Pass prompt via stdin ('-'), --prompt-file, or --prompt."
+        )
+
+    if prompt_str is not None and prompt_str != "-":
+        if not prompt_str.strip():
+            raise ValueError("Prompt must be a non-empty string.")
+        return prompt_str
+
+    if prompt_file is not None and prompt_file != "-":
+        p = expand_path(prompt_file, home)
+        if not p.is_file():
+            raise ValueError(f"--prompt-file does not exist or is not a file: {prompt_file}")
+        text = p.read_text(encoding="utf-8")
+        if not text.strip():
+            raise ValueError("Prompt file must not be empty.")
+        return text
+
+    if stdin_marker == "-" or prompt_str == "-" or prompt_file == "-":
+        text = sys.stdin.read()
+        if not text or not text.strip():
+            raise ValueError("Prompt read from stdin must be a non-empty string.")
+        return text
+
+    if sys.stdin.isatty():
+        return None
+
+    try:
+        ready, _, _ = select.select([sys.stdin], [], [], 0.0)
+    except (OSError, ValueError):
+        return None
+    if not ready:
+        return None
+    text = sys.stdin.read()
+    return text if (text and text.strip()) else None
+
+
+def resolve_review_request(
+    args: argparse.Namespace,
+    *,
+    home: Path,
+    effective_cwd: str,
+) -> Dict[str, Any]:
+    sub = args.subcommand
+    uncommitted = bool(getattr(args, "uncommitted", False))
+    base_raw = getattr(args, "base", None)
+    commit_raw = getattr(args, "commit", None)
+    title_raw = getattr(args, "title", None)
+    spec_raw = getattr(args, "spec", None)
+
+    base_ref = base_raw.strip() if isinstance(base_raw, str) else None
+    if base_raw is not None and not base_ref:
+        raise ValueError("--base must be a non-empty string.")
+
+    commit_sha = commit_raw.strip() if isinstance(commit_raw, str) else None
+    if commit_raw is not None and not commit_sha:
+        raise ValueError("--commit must be a non-empty string.")
+
+    title_str = title_raw.strip() if isinstance(title_raw, str) else None
+    if title_raw is not None and not title_str:
+        raise ValueError("--title must be a non-empty string.")
+
+    optional_prompt = read_optional_prompt_input(args, home)
+    diff_flag_count = int(uncommitted) + int(bool(base_ref)) + int(bool(commit_sha))
+
+    if sub == "review":
+        total_targets = diff_flag_count + int(optional_prompt is not None)
+        if total_targets > 1:
+            raise ValueError(
+                "`review` targets (`--uncommitted`, `--base`, `--commit`, and custom prompt) are mutually exclusive "
+                "in Codex CLI. Use `adversarial-review` to combine a diff target with custom instructions or `--spec`."
+            )
+        if total_targets == 0:
+            uncommitted = True
+
+        if uncommitted:
+            review_args = ["--uncommitted"]
+            prompt_record = "[review --uncommitted]\n"
+            stdin_payload = ""
+        elif base_ref:
+            review_args = ["--base", base_ref]
+            prompt_record = f"[review --base {base_ref}]\n"
+            stdin_payload = ""
+        elif commit_sha:
+            review_args = ["--commit", commit_sha]
+            prompt_record = f"[review --commit {commit_sha}]\n"
+            stdin_payload = ""
+        else:
+            assert optional_prompt is not None
+            review_args = ["-"]
+            prompt_record = optional_prompt
+            stdin_payload = optional_prompt
+
+        if title_str:
+            review_args = ["--title", title_str, *review_args]
+
+        return {
+            "review_args": review_args,
+            "stdin_payload": stdin_payload,
+            "prompt_record": prompt_record,
+            "spec_path": None,
+            "fresh_thread": True,
+        }
+
+    if sub == "adversarial-review":
+        if diff_flag_count > 1:
+            raise ValueError("Choose at most one diff selector among `--uncommitted`, `--base`, and `--commit`.")
+
+        spec_path_resolved: Optional[Path] = None
+        spec_text: Optional[str] = None
+        if spec_raw is not None:
+            spec_candidate = expand_path(spec_raw, home)
+            if not spec_candidate.is_file():
+                raise ValueError(f"--spec does not exist or is not a file: {spec_raw}")
+            spec_path_resolved = spec_candidate.resolve()
+            spec_text = spec_path_resolved.read_text(encoding="utf-8")
+
+        if uncommitted:
+            diff_desc = (
+                "Inspect uncommitted staged, unstaged, and untracked working-tree changes "
+                "(`git status --short` and `git diff HEAD`)."
+            )
+        elif base_ref:
+            diff_desc = (
+                f"Inspect all changes against base ref `{base_ref}` "
+                f"(`git diff {base_ref}...HEAD` plus any uncommitted working-tree changes)."
+            )
+        elif commit_sha:
+            diff_desc = f"Inspect the changes introduced by commit `{commit_sha}` (`git show {commit_sha}`)."
+        else:
+            diff_desc = (
+                "Inspect uncommitted working-tree changes (`git status --short` and `git diff HEAD`); "
+                "if the working tree is clean, inspect the latest commit on HEAD (`git show HEAD`)."
+            )
+
+        xml_parts: List[str] = [
+            "<task>\n"
+            "Run an independent, fresh-eyes adversarial architecture, correctness, rollback-safety, and risk review "
+            "in strictly read-only mode. Hunt for subtle failure modes, concurrency or signal races, state-recovery "
+            "gaps, boundary-condition bugs, sandbox/security leaks, tautological tests, and specification drift.\n"
+            "</task>",
+            "<review_target>\n"
+            f"  <cwd>{xml_escape(effective_cwd)}</cwd>\n"
+            f"  <diff_scope>{xml_escape(diff_desc)}</diff_scope>"
+            + (
+                f"\n  <focus_instructions>{xml_escape(optional_prompt)}</focus_instructions>\n</review_target>"
+                if optional_prompt
+                else "\n</review_target>"
+            ),
+        ]
+
+        if spec_path_resolved is not None and spec_text is not None:
+            xml_parts.append(
+                f"<specification path={xml_quoteattr(str(spec_path_resolved))}>\n"
+                f"{xml_escape(spec_text)}\n"
+                "</specification>"
+            )
+
+        xml_parts.extend(
+            [
+                "<anti_sycophancy_rules>\n"
+                "- Evaluate the code with zero co-author loyalty or benefit of the doubt.\n"
+                "- Do not praise style or offer filler summaries; challenge unstated assumptions and edge cases.\n"
+                "- Verify every suspected defect directly against repository files before reporting it.\n"
+                "</anti_sycophancy_rules>",
+                "<grounding_rules>\n"
+                "- Every finding MUST cite concrete `file:line` (or `file:start-end`) primary evidence.\n"
+                "- Assign an explicit severity tier (`[P0 / Critical]`, `[P1 / High]`, `[P2 / Medium]`, `[P3 / Low]`) "
+                "and describe the exact failure trigger and user-visible blast radius.\n"
+                "- Omit ungrounded style nitpicks that lack a concrete `file:line` defect or specification violation.\n"
+                "- Conclude with `Verdict: PASS` or `Verdict: CHANGES_REQUIRED`.\n"
+                "</grounding_rules>",
+                "<dig_deeper_nudge>\n"
+                "Before finalizing, trace at least one cross-boundary interaction beyond the changed lines "
+                "(caller/callee contracts, error/signal cleanup paths, persisted metadata invariants, and test seam "
+                "coverage) using read-only commands.\n"
+                "</dig_deeper_nudge>",
+            ]
+        )
+
+        xml_prompt = "\n\n".join(xml_parts) + "\n"
+        return {
+            "review_args": [],
+            "stdin_payload": xml_prompt,
+            "prompt_record": xml_prompt,
+            "spec_path": str(spec_path_resolved) if spec_path_resolved is not None else None,
+            "fresh_thread": True,
+        }
+
+    raise ValueError(f"Unsupported review subcommand: {sub}")
+
+
 def handle_status(args: argparse.Namespace) -> int:
     home = get_home_dir()
     nvm_candidates = discover_nvm_codex_bins(home)
@@ -596,7 +807,7 @@ def handle_status(args: argparse.Namespace) -> int:
 
 def resolve_target_thread_and_marker(args: argparse.Namespace) -> Tuple[Optional[str], Optional[str]]:
     sub = args.subcommand
-    if sub == "start":
+    if sub in ("start", "review", "adversarial-review"):
         return None, getattr(args, "stdin_marker", None)
 
     pos = list(getattr(args, "pos_args", []) or [])
@@ -632,19 +843,261 @@ def resolve_target_thread_and_marker(args: argparse.Namespace) -> Tuple[Optional
     return chosen, stdin_marker
 
 
+def find_git_binary() -> str:
+    found = shutil.which("git")
+    if found:
+        return found
+    fallback_path = os.pathsep.join([os.defpath, "/usr/local/bin", "/usr/bin", "/bin"])
+    return shutil.which("git", path=fallback_path) or "git"
+
+
+def run_git(git_args: List[str], *, cwd: Optional[str] = None) -> subprocess.CompletedProcess[str]:
+    cmd = [find_git_binary()]
+    if cwd is not None:
+        cmd.extend(["-C", cwd])
+    cmd.extend(git_args)
+    return subprocess.run(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+    )
+
+
+def find_prior_thread_worktree(runs_dir: Path, target_thread: Optional[str]) -> Optional[Dict[str, Any]]:
+    if not runs_dir.is_dir() or not target_thread:
+        return None
+    candidates: List[Tuple[float, str, str, Dict[str, Any]]] = []
+    try:
+        entries = list(runs_dir.iterdir())
+    except OSError:
+        return None
+
+    for entry in entries:
+        meta_file = entry / "meta.json"
+        if not meta_file.is_file():
+            continue
+        try:
+            mdata = json.loads(meta_file.read_text(encoding="utf-8"))
+            mtime = meta_file.stat().st_mtime
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(mdata, dict):
+            continue
+        if target_thread != "last" and mdata.get("thread_id") != target_thread:
+            continue
+        wt = mdata.get("worktree_path")
+        if not (isinstance(wt, str) and wt and os.path.isdir(wt) and not mdata.get("worktree_cleaned")):
+            if target_thread == "last":
+                # Still record newest overall run so we only reuse if the latest run had a worktree
+                candidates.append((mtime, str(mdata.get("started_at") or ""), entry.name, mdata))
+            continue
+        candidates.append((mtime, str(mdata.get("started_at") or ""), entry.name, mdata))
+
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+    chosen = candidates[0][3]
+    wt = chosen.get("worktree_path")
+    if isinstance(wt, str) and wt and os.path.isdir(wt) and not chosen.get("worktree_cleaned"):
+        return chosen
+    return None
+
+
+def prepare_workspace_and_sandbox(
+    args: argparse.Namespace,
+    *,
+    home: Path,
+    cache_root: Path,
+    run_id: str,
+    cwd_arg: Optional[str],
+    target_cwd: str,
+    target_thread: Optional[str],
+) -> Dict[str, Any]:
+    want_write = bool(getattr(args, "write", False))
+    in_place = bool(getattr(args, "in_place", False))
+    wt_override = getattr(args, "worktree_path", None)
+    new_worktree = bool(getattr(args, "new_worktree", False))
+
+    if not want_write:
+        if in_place:
+            raise ValueError("`--in-place` requires `--write`.")
+        if wt_override:
+            raise ValueError("`--worktree-path` requires `--write`.")
+        if new_worktree:
+            raise ValueError("`--new-worktree` requires `--write`.")
+        return {
+            "sandbox_mode": "read-only",
+            "write_mode": None,
+            "effective_cwd": target_cwd,
+            "pass_cd": cwd_arg is not None,
+            "worktree_path": None,
+            "worktree_branch": None,
+            "source_repo_root": None,
+            "worktree_reused": False,
+            "auto_skip_git": False,
+        }
+
+    if in_place:
+        if wt_override or new_worktree:
+            raise ValueError("Cannot combine `--in-place` with `--worktree-path` or `--new-worktree`.")
+        git_chk = run_git(["rev-parse", "--is-inside-work-tree"], cwd=target_cwd)
+        inside_git = git_chk.returncode == 0 and git_chk.stdout.strip() == "true"
+        return {
+            "sandbox_mode": "workspace-write",
+            "write_mode": "in-place",
+            "effective_cwd": target_cwd,
+            "pass_cd": True,
+            "worktree_path": None,
+            "worktree_branch": None,
+            "source_repo_root": None,
+            "worktree_reused": False,
+            "auto_skip_git": not inside_git,
+        }
+
+    if wt_override:
+        if new_worktree:
+            raise ValueError("Cannot combine `--worktree-path` and `--new-worktree`.")
+        wt_dir = expand_path(wt_override, home)
+        if not wt_dir.is_dir():
+            raise ValueError(f"--worktree-path does not exist or is not a directory: {wt_override}")
+        top_res = run_git(["rev-parse", "--show-toplevel"], cwd=str(wt_dir))
+        if top_res.returncode != 0:
+            raise ValueError(f"--worktree-path is not inside a Git worktree: {wt_override}")
+        wt_root = Path(top_res.stdout.strip()).resolve()
+        branch_res = run_git(["symbolic-ref", "--quiet", "--short", "HEAD"], cwd=str(wt_root))
+        wt_branch = branch_res.stdout.strip() if branch_res.returncode == 0 else None
+        src_root: Optional[str] = None
+        common_res = run_git(["rev-parse", "--git-common-dir"], cwd=str(wt_root))
+        if common_res.returncode == 0 and common_res.stdout.strip():
+            cdir = Path(common_res.stdout.strip())
+            if not cdir.is_absolute():
+                cdir = (wt_root / cdir).resolve()
+            else:
+                cdir = cdir.resolve()
+            if cdir.name == ".git":
+                src_root = str(cdir.parent)
+        mapped_cwd = wt_dir.resolve()
+        if cwd_arg is not None and src_root:
+            req_cwd = Path(target_cwd).resolve()
+            src_path = Path(src_root).resolve()
+            if req_cwd.is_relative_to(src_path):
+                cand = wt_root / req_cwd.relative_to(src_path)
+                if cand.is_dir():
+                    mapped_cwd = cand
+        return {
+            "sandbox_mode": "workspace-write",
+            "write_mode": "worktree",
+            "effective_cwd": str(mapped_cwd),
+            "pass_cd": True,
+            "worktree_path": str(wt_root),
+            "worktree_branch": wt_branch,
+            "source_repo_root": src_root,
+            "worktree_reused": True,
+            "auto_skip_git": False,
+        }
+
+    if args.subcommand in ("reply", "fork") and not new_worktree:
+        prior = find_prior_thread_worktree(cache_root / "runs", target_thread)
+        if prior is not None:
+            wt_root = Path(prior["worktree_path"]).resolve()
+            src_raw = prior.get("source_repo_root")
+            src_path = Path(src_raw).resolve() if isinstance(src_raw, str) and src_raw else None
+            wt_branch = prior.get("worktree_branch") if isinstance(prior.get("worktree_branch"), str) else None
+            if cwd_arg is not None:
+                req_cwd = Path(target_cwd).resolve()
+                if req_cwd.is_relative_to(wt_root):
+                    mapped = req_cwd
+                elif src_path is not None and req_cwd.is_relative_to(src_path):
+                    mapped = wt_root / req_cwd.relative_to(src_path)
+                else:
+                    mapped = wt_root
+            else:
+                prior_cwd = prior.get("cwd")
+                if (
+                    isinstance(prior_cwd, str)
+                    and prior_cwd
+                    and os.path.isdir(prior_cwd)
+                    and Path(prior_cwd).resolve().is_relative_to(wt_root)
+                ):
+                    mapped = Path(prior_cwd).resolve()
+                else:
+                    mapped = wt_root
+            if not mapped.is_dir():
+                mapped = wt_root
+            return {
+                "sandbox_mode": "workspace-write",
+                "write_mode": "worktree",
+                "effective_cwd": str(mapped),
+                "pass_cd": True,
+                "worktree_path": str(wt_root),
+                "worktree_branch": wt_branch,
+                "source_repo_root": str(src_path) if src_path else None,
+                "worktree_reused": True,
+                "auto_skip_git": False,
+            }
+
+    top_res = run_git(["rev-parse", "--show-toplevel"], cwd=target_cwd)
+    if top_res.returncode != 0:
+        raise ValueError(
+            f"`--write` isolates changes in a Git worktree by default, but {target_cwd!r} is not inside a Git "
+            "repository. Pass `--write --in-place` to mutate a non-Git directory directly."
+        )
+
+    src_root_path = Path(top_res.stdout.strip()).resolve()
+    req_resolved = Path(target_cwd).resolve()
+    rel_sub = req_resolved.relative_to(src_root_path) if req_resolved.is_relative_to(src_root_path) else Path(".")
+
+    wt_path = cache_root / "worktrees" / run_id
+    wt_path.parent.mkdir(parents=True, exist_ok=True)
+    branch_name: Optional[str] = f"codex-delegate/{run_id}"
+
+    add_res = run_git(["worktree", "add", "-b", branch_name, str(wt_path), "HEAD"], cwd=str(src_root_path))
+    if add_res.returncode != 0:
+        branch_name = None
+        detach_res = run_git(["worktree", "add", "--detach", str(wt_path), "HEAD"], cwd=str(src_root_path))
+        if detach_res.returncode != 0:
+            raise ValueError(
+                f"Failed to create isolated Git worktree at {wt_path}: {detach_res.stderr.strip() or add_res.stderr.strip()}"
+            )
+
+    mapped_dir = wt_path / rel_sub
+    if not mapped_dir.is_dir():
+        mapped_dir = wt_path
+
+    return {
+        "sandbox_mode": "workspace-write",
+        "write_mode": "worktree",
+        "effective_cwd": str(mapped_dir),
+        "pass_cd": True,
+        "worktree_path": str(wt_path),
+        "worktree_branch": branch_name,
+        "source_repo_root": str(src_root_path),
+        "worktree_reused": False,
+        "auto_skip_git": False,
+    }
+
+
 def build_exec_command(
     launcher: str,
     args: argparse.Namespace,
     *,
     home: Path,
-    cwd_arg: Optional[str],
+    pass_cd: bool,
     effective_cwd: str,
     last_msg_path: Path,
     target_thread: Optional[str],
     sandbox_mode: str = "read-only",
+    auto_skip_git: bool = False,
+    review_args: Optional[List[str]] = None,
 ) -> List[str]:
+    sub = args.subcommand
     cmd: List[str] = [launcher, "exec", "--color", "never"]
-    if cwd_arg is not None:
+    if pass_cd or sub in ("review", "adversarial-review"):
         cmd.extend(["-C", effective_cwd])
 
     for raw_dir in getattr(args, "add_dirs", None) or []:
@@ -653,13 +1106,21 @@ def build_exec_command(
             raise ValueError(f"--add-dir does not exist or is not a directory: {raw_dir}")
         cmd.extend(["--add-dir", str(d_path)])
 
-    sub = args.subcommand
-    if sub == "start":
+    if sub == "review":
+        for raw_img in getattr(args, "images", None) or []:
+            img_path = expand_path(raw_img, home)
+            if not img_path.is_file():
+                raise ValueError(f"--image does not exist or is not a file: {raw_img}")
+            cmd.extend(["-i", str(img_path)])
+
+    if sub in ("start", "adversarial-review"):
         cmd.extend(["--json", "-o", str(last_msg_path), "-s", sandbox_mode])
     elif sub == "reply":
         cmd.extend(["resume", "--json", "-o", str(last_msg_path)])
     elif sub == "fork":
         cmd.extend(["fork", "--json", "-o", str(last_msg_path)])
+    elif sub == "review":
+        cmd.extend(["review", "--json", "-o", str(last_msg_path)])
     else:
         raise ValueError(f"Unsupported execution subcommand: {sub}")
 
@@ -678,13 +1139,14 @@ def build_exec_command(
             )
         cmd.extend(["-c", f'model_reasoning_effort="{effort_clean}"'])
 
-    for raw_img in getattr(args, "images", None) or []:
-        img_path = expand_path(raw_img, home)
-        if not img_path.is_file():
-            raise ValueError(f"--image does not exist or is not a file: {raw_img}")
-        cmd.extend(["-i", str(img_path)])
+    if sub != "review":
+        for raw_img in getattr(args, "images", None) or []:
+            img_path = expand_path(raw_img, home)
+            if not img_path.is_file():
+                raise ValueError(f"--image does not exist or is not a file: {raw_img}")
+            cmd.extend(["-i", str(img_path)])
 
-    if bool(getattr(args, "skip_git_repo_check", False)):
+    if bool(getattr(args, "skip_git_repo_check", False)) or auto_skip_git:
         cmd.append("--skip-git-repo-check")
 
     for item in getattr(args, "config_overrides", None) or []:
@@ -706,40 +1168,88 @@ def build_exec_command(
             cmd.append("--last")
         else:
             cmd.append(target_thread)
+        cmd.append("-")
+    elif sub == "review":
+        cmd.extend(["-c", 'sandbox_mode="read-only"'])
+        cmd.extend(review_args or ["--uncommitted"])
+    else:
+        cmd.append("-")
 
-    cmd.append("-")
     return cmd
 
 
-def terminate_process_group(proc: subprocess.Popen) -> None:
-    pgid = proc.pid
-    try:
-        os.killpg(pgid, signal.SIGTERM)
-    except OSError:
-        if proc.poll() is None:
-            try:
-                proc.terminate()
-            except OSError:
-                pass
-
-    try:
-        proc.wait(timeout=1.5)
-    except subprocess.TimeoutExpired:
-        pass
-
-    # Ensure no surviving grandchild remains in the session process group
+def is_pgid_alive(pgid: int) -> bool:
+    if pgid <= 0:
+        return False
+    proc_root = Path("/proc")
+    if proc_root.is_dir():
+        try:
+            for entry in proc_root.iterdir():
+                if not entry.name.isdigit():
+                    continue
+                stat_file = entry / "stat"
+                try:
+                    stat_text = stat_file.read_text(encoding="utf-8")
+                except OSError:
+                    continue
+                rparen = stat_text.rfind(")")
+                if rparen == -1:
+                    continue
+                fields = stat_text[rparen + 1 :].split()
+                if len(fields) >= 3 and fields[0] != "Z":
+                    try:
+                        if int(fields[2]) == pgid:
+                            return True
+                    except ValueError:
+                        continue
+            return False
+        except OSError:
+            pass
     try:
         os.killpg(pgid, 0)
-    except OSError:
-        return
-    try:
-        os.killpg(pgid, signal.SIGKILL)
-    except OSError:
-        if proc.poll() is None:
-            try:
-                proc.kill()
-            except OSError:
-                pass
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def terminate_pgid_by_id(pgid: Optional[int], pid: Optional[int]) -> None:
+    target_pgid = pgid if isinstance(pgid, int) and pgid > 0 else (pid if isinstance(pid, int) and pid > 0 else None)
+    if target_pgid is not None:
+        try:
+            os.killpg(target_pgid, signal.SIGTERM)
+        except OSError:
+            if isinstance(pid, int) and pid > 0:
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                except OSError:
+                    pass
+
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline:
+            if not is_pgid_alive(target_pgid):
+                return
+            time.sleep(0.05)
+
+        try:
+            os.killpg(target_pgid, signal.SIGKILL)
+        except OSError:
+            if isinstance(pid, int) and pid > 0:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
+                    pass
+
+        kill_deadline = time.monotonic() + 1.0
+        while time.monotonic() < kill_deadline:
+            if not is_pgid_alive(target_pgid):
+                return
+            time.sleep(0.05)
+
+
+def terminate_process_group(proc: subprocess.Popen) -> None:
+    terminate_pgid_by_id(proc.pid, proc.pid)
     if proc.poll() is None:
         try:
             proc.wait(timeout=1.0)
@@ -747,12 +1257,36 @@ def terminate_process_group(proc: subprocess.Popen) -> None:
             pass
 
 
+def rollback_created_worktree(ws: Dict[str, Any], worktrees_root: Path) -> None:
+    if ws.get("write_mode") != "worktree" or ws.get("worktree_reused"):
+        return
+    wt_raw = ws.get("worktree_path")
+    src_root = ws.get("source_repo_root")
+    wt_branch = ws.get("worktree_branch")
+    if isinstance(wt_raw, str) and wt_raw:
+        if isinstance(src_root, str) and src_root and os.path.isdir(src_root):
+            if os.path.exists(wt_raw):
+                rm_res = run_git(["worktree", "remove", "--force", wt_raw], cwd=src_root)
+                if rm_res.returncode != 0 and Path(wt_raw).resolve().is_relative_to(worktrees_root.resolve()):
+                    shutil.rmtree(wt_raw, ignore_errors=True)
+            run_git(["worktree", "prune"], cwd=src_root)
+            if isinstance(wt_branch, str) and wt_branch.startswith("codex-delegate/"):
+                run_git(["branch", "-D", wt_branch], cwd=src_root)
+        elif os.path.exists(wt_raw) and Path(wt_raw).resolve().is_relative_to(worktrees_root.resolve()):
+            shutil.rmtree(wt_raw, ignore_errors=True)
+
+
 def execute_codex_run(args: argparse.Namespace) -> int:
     home = get_home_dir()
+    is_review_sub = args.subcommand in ("review", "adversarial-review")
+
     try:
         target_thread, stdin_marker = resolve_target_thread_and_marker(args)
         args.stdin_marker = stdin_marker
-        prompt_text = read_prompt_input(args, home)
+        if not is_review_sub:
+            prompt_text = read_prompt_input(args, home)
+        else:
+            prompt_text = ""
     except ValueError as exc:
         sys.stderr.write(f"Error: {exc}\n")
         return 2
@@ -775,9 +1309,9 @@ def execute_codex_run(args: argparse.Namespace) -> int:
         if not cwd_path.is_dir():
             sys.stderr.write(f"Error: --cwd does not exist or is not a directory: {cwd_arg}\n")
             return 2
-        effective_cwd = str(cwd_path)
+        target_cwd = str(cwd_path)
     else:
-        effective_cwd = os.getcwd()
+        target_cwd = os.getcwd()
 
     nvm_candidates = discover_nvm_codex_bins(home)
     launcher, _ = resolve_codex_launcher(home, nvm_candidates)
@@ -792,17 +1326,50 @@ def execute_codex_run(args: argparse.Namespace) -> int:
     last_msg_path = run_dir / "last_message.md"
 
     try:
+        ws = prepare_workspace_and_sandbox(
+            args,
+            home=home,
+            cache_root=cache_root,
+            run_id=run_id,
+            cwd_arg=cwd_arg,
+            target_cwd=target_cwd,
+            target_thread=target_thread,
+        )
+    except ValueError as exc:
+        sys.stderr.write(f"Error: {exc}\n")
+        return 2
+
+    effective_cwd = ws["effective_cwd"]
+    sandbox_mode = ws["sandbox_mode"]
+
+    review_req: Optional[Dict[str, Any]] = None
+    stdin_payload = prompt_text
+    prompt_record = prompt_text
+    if is_review_sub:
+        try:
+            review_req = resolve_review_request(args, home=home, effective_cwd=effective_cwd)
+        except ValueError as exc:
+            rollback_created_worktree(ws, cache_root / "worktrees")
+            sys.stderr.write(f"Error: {exc}\n")
+            return 2
+        stdin_payload = review_req["stdin_payload"]
+        prompt_record = review_req["prompt_record"]
+
+    try:
         cmd = build_exec_command(
             launcher,
             args,
             home=home,
-            cwd_arg=cwd_arg,
+            pass_cd=ws["pass_cd"],
             effective_cwd=effective_cwd,
             last_msg_path=last_msg_path,
             target_thread=target_thread,
-            sandbox_mode="read-only",
+            sandbox_mode=sandbox_mode,
+            auto_skip_git=ws["auto_skip_git"],
+            review_args=review_req["review_args"] if review_req is not None else None,
         )
     except ValueError as exc:
+        rollback_created_worktree(ws, cache_root / "worktrees")
         sys.stderr.write(f"Error: {exc}\n")
         return 2
 
@@ -812,7 +1379,7 @@ def execute_codex_run(args: argparse.Namespace) -> int:
     stderr_path = run_dir / "stderr.log"
     meta_path = run_dir / "meta.json"
 
-    prompt_path.write_text(prompt_text, encoding="utf-8")
+    prompt_path.write_text(prompt_record, encoding="utf-8")
     events_path.write_text("", encoding="utf-8")
     stderr_path.write_text("", encoding="utf-8")
 
@@ -833,13 +1400,21 @@ def execute_codex_run(args: argparse.Namespace) -> int:
         "status": "running",
         "thread_id": target_thread if (args.subcommand == "reply" and target_thread != "last") else None,
         "parent_thread_id": target_thread,
-        "sandbox_mode": "read-only",
+        "fresh_thread": True if args.subcommand in ("start", "review", "adversarial-review") else False,
+        "spec_path": review_req["spec_path"] if review_req is not None else None,
+        "sandbox_mode": sandbox_mode,
+        "write_mode": ws["write_mode"],
         "model": getattr(args, "model", None),
         "reasoning_effort": getattr(args, "reasoning_effort", None),
         "cwd": effective_cwd,
-        "worktree_path": None,
+        "source_repo_root": ws["source_repo_root"],
+        "worktree_path": ws["worktree_path"],
+        "worktree_branch": ws["worktree_branch"],
+        "worktree_reused": ws["worktree_reused"],
+        "worktree_cleaned": False if ws["write_mode"] == "worktree" else None,
         "launcher_path": launcher,
         "command": cmd,
+        "runner_pid": os.getpid(),
         "pid": None,
         "pgid": None,
         "exit_code": None,
@@ -888,7 +1463,8 @@ def execute_codex_run(args: argparse.Namespace) -> int:
     def feed_stdin() -> None:
         assert proc.stdin is not None
         try:
-            proc.stdin.write(prompt_text)
+            if stdin_payload:
+                proc.stdin.write(stdin_payload)
         except OSError:
             pass
         finally:
@@ -965,11 +1541,17 @@ def execute_codex_run(args: argparse.Namespace) -> int:
     elif not last_msg_path.is_file():
         last_msg_path.write_text("", encoding="utf-8")
 
+    external_cancel = (run_dir / "cancel.requested").is_file()
+    was_cancelled = cancelled_by_signal is not None or external_cancel
+
     errors_list = list(parsed["errors"])
-    if cancelled_by_signal is not None:
+    if was_cancelled:
         status = "cancelled"
-        final_rc = 128 + cancelled_by_signal
-        errors_list.append(f"Terminated by signal {cancelled_by_signal}.")
+        final_rc = (128 + cancelled_by_signal) if cancelled_by_signal is not None else 143
+        if cancelled_by_signal is not None:
+            errors_list.append(f"Terminated by signal {cancelled_by_signal}.")
+        else:
+            errors_list.append("Cancelled via codex_run.py cancel.")
     elif timed_out:
         status = "timed_out"
         final_rc = 124
@@ -987,7 +1569,7 @@ def execute_codex_run(args: argparse.Namespace) -> int:
         {
             "status": status,
             "thread_id": resolved_tid,
-            "exit_code": final_rc if timed_out or cancelled_by_signal is not None else proc.returncode,
+            "exit_code": final_rc if timed_out or was_cancelled else proc.returncode,
             "timed_out": timed_out,
             "finished_at": utc_now_iso(),
             "duration_seconds": round(time.monotonic() - started_wall, 3),
@@ -1002,9 +1584,10 @@ def execute_codex_run(args: argparse.Namespace) -> int:
 
     tok_str = format_token_summary(parsed["token_usage"])
     tid_str = resolved_tid or "none"
+    wt_part = f" | worktree={ws['worktree_path']}" if ws["worktree_path"] else ""
     header = (
         f"[codex-delegate | run_id={run_id} | thread_id={tid_str} | "
-        f"status={status} | tokens({tok_str}) | output={last_msg_path}]"
+        f"status={status}{wt_part} | tokens({tok_str}) | output={last_msg_path}]"
     )
 
     sections: List[str] = [header]
@@ -1020,6 +1603,345 @@ def execute_codex_run(args: argparse.Namespace) -> int:
 
     sys.stdout.write("\n\n".join(sections) + "\n")
     return final_rc
+
+
+def validate_run_id_token(raw_id: str) -> str:
+    rid = raw_id.strip()
+    if not rid or "/" in rid or "\\" in rid or ".." in rid:
+        raise ValueError(f"Invalid run_id: {raw_id!r}")
+    return rid
+
+
+def is_meta_run_active(mdata: Dict[str, Any]) -> bool:
+    if mdata.get("status") != "running":
+        return False
+    pid = mdata.get("pid")
+    if isinstance(pid, int) and is_pid_alive(pid):
+        return True
+    runner_pid = mdata.get("runner_pid")
+    if pid is None and isinstance(runner_pid, int) and is_pid_alive(runner_pid):
+        return True
+    return False
+
+
+def infer_source_repo_from_worktree(wt_path: Path) -> Optional[str]:
+    if not wt_path.is_dir():
+        return None
+    common_res = run_git(["rev-parse", "--git-common-dir"], cwd=str(wt_path))
+    if common_res.returncode != 0 or not common_res.stdout.strip():
+        return None
+    cdir = Path(common_res.stdout.strip())
+    if not cdir.is_absolute():
+        cdir = (wt_path / cdir).resolve()
+    else:
+        cdir = cdir.resolve()
+    if cdir.name == ".git":
+        return str(cdir.parent)
+    return None
+
+
+def handle_cancel(args: argparse.Namespace) -> int:
+    home = get_home_dir()
+    cache_root = resolve_cache_dir(getattr(args, "cache_dir", None), home)
+    runs_dir = cache_root / "runs"
+
+    raw_ids = list(getattr(args, "run_ids", []) or [])
+    opt_id = getattr(args, "run_id_opt", None)
+    if opt_id:
+        raw_ids.append(opt_id)
+    cancel_all = bool(getattr(args, "all", False))
+
+    if cancel_all and raw_ids:
+        sys.stderr.write("Error: Cannot combine `<run_id>` with `--all`.\n")
+        return 2
+    if not cancel_all and not raw_ids:
+        sys.stderr.write("Error: `cancel` requires `<run_id>` or `--all`.\n")
+        return 2
+
+    try:
+        target_ids = [validate_run_id_token(r) for r in raw_ids]
+    except ValueError as exc:
+        sys.stderr.write(f"Error: {exc}\n")
+        return 2
+
+    cancelled: List[str] = []
+    already_finished: List[str] = []
+    errors: List[str] = []
+
+    if cancel_all:
+        candidate_ids: List[str] = []
+        if runs_dir.is_dir():
+            for entry in sorted(runs_dir.iterdir(), key=lambda p: p.name):
+                mfile = entry / "meta.json"
+                if not mfile.is_file():
+                    continue
+                try:
+                    mdata = json.loads(mfile.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    continue
+                if isinstance(mdata, dict) and mdata.get("status") == "running":
+                    candidate_ids.append(entry.name)
+    else:
+        candidate_ids = target_ids
+
+    for rid in candidate_ids:
+        run_dir = runs_dir / rid
+        meta_path = run_dir / "meta.json"
+        if not meta_path.is_file():
+            msg = f"Run not found: {rid}"
+            errors.append(msg)
+            sys.stderr.write(f"Error: {msg}\n")
+            continue
+
+        try:
+            mdata = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            msg = f"Failed to read meta.json for {rid}: {exc}"
+            errors.append(msg)
+            sys.stderr.write(f"Error: {msg}\n")
+            continue
+
+        if not isinstance(mdata, dict):
+            msg = f"Corrupt meta.json for {rid}"
+            errors.append(msg)
+            sys.stderr.write(f"Error: {msg}\n")
+            continue
+
+        cur_status = mdata.get("status")
+        if cur_status != "running":
+            already_finished.append(rid)
+            continue
+
+        # Mark cancellation intent before signaling so wrapper process records status="cancelled"
+        try:
+            (run_dir / "cancel.requested").write_text(utc_now_iso() + "\n", encoding="utf-8")
+        except OSError:
+            pass
+
+        pid = mdata.get("pid") if isinstance(mdata.get("pid"), int) else None
+        pgid = mdata.get("pgid") if isinstance(mdata.get("pgid"), int) else pid
+        runner_pid = mdata.get("runner_pid") if isinstance(mdata.get("runner_pid"), int) else None
+
+        if runner_pid and runner_pid != os.getpid() and is_pid_alive(runner_pid):
+            try:
+                os.kill(runner_pid, signal.SIGTERM)
+            except OSError:
+                pass
+
+        terminate_pgid_by_id(pgid, pid)
+
+        if runner_pid and runner_pid != os.getpid():
+            wait_deadline = time.monotonic() + 1.0
+            while time.monotonic() < wait_deadline and is_pid_alive(runner_pid):
+                time.sleep(0.03)
+
+        # Ensure meta.json reflects status == "cancelled" even if wrapper had already died
+        try:
+            latest = json.loads(meta_path.read_text(encoding="utf-8"))
+            if isinstance(latest, dict):
+                mdata = latest
+        except (OSError, json.JSONDecodeError):
+            pass
+
+        if mdata.get("status") != "cancelled":
+            mdata["status"] = "cancelled"
+            if mdata.get("finished_at") is None:
+                mdata["finished_at"] = utc_now_iso()
+            if mdata.get("exit_code") is None:
+                mdata["exit_code"] = 143
+            errs = list(mdata.get("errors") or [])
+            if not any("cancel" in str(e).lower() or "signal" in str(e).lower() for e in errs):
+                errs.append("Cancelled via codex_run.py cancel.")
+            mdata["errors"] = errs
+            write_json_atomic(meta_path, mdata)
+
+        cancelled.append(rid)
+
+    ok = len(errors) == 0
+    payload = {
+        "ok": ok,
+        "cancelled": cancelled,
+        "already_finished": already_finished,
+        "errors": errors,
+    }
+    sys.stdout.write(json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
+    return 0 if ok else 1
+
+
+def handle_cleanup(args: argparse.Namespace) -> int:
+    home = get_home_dir()
+    cache_root = resolve_cache_dir(getattr(args, "cache_dir", None), home)
+    runs_dir = cache_root / "runs"
+    worktrees_root = cache_root / "worktrees"
+
+    raw_ids = list(getattr(args, "run_ids", []) or [])
+    opt_id = getattr(args, "run_id_opt", None)
+    if opt_id:
+        raw_ids.append(opt_id)
+    clean_all = bool(getattr(args, "all", False))
+    force = bool(getattr(args, "force", False))
+
+    if clean_all and raw_ids:
+        sys.stderr.write("Error: Cannot combine `<run_id>` with `--all`.\n")
+        return 2
+    if not clean_all and not raw_ids:
+        sys.stderr.write("Error: `cleanup` requires `<run_id>` or `--all`.\n")
+        return 2
+
+    try:
+        target_ids = [validate_run_id_token(r) for r in raw_ids]
+    except ValueError as exc:
+        sys.stderr.write(f"Error: {exc}\n")
+        return 2
+
+    all_metas: Dict[str, Tuple[Path, Dict[str, Any]]] = {}
+    if runs_dir.is_dir():
+        for entry in sorted(runs_dir.iterdir(), key=lambda p: p.name):
+            mfile = entry / "meta.json"
+            if not mfile.is_file():
+                continue
+            try:
+                mdata = json.loads(mfile.read_text(encoding="utf-8"))
+                if isinstance(mdata, dict):
+                    all_metas[entry.name] = (mfile, mdata)
+            except (OSError, json.JSONDecodeError):
+                continue
+
+    cleaned_ids: List[str] = []
+    cleaned_worktrees: List[str] = []
+    skipped: List[Dict[str, Any]] = []
+    errors: List[str] = []
+    processed_wt_paths: set[str] = set()
+
+    if clean_all:
+        candidate_ids = list(all_metas.keys())
+        if worktrees_root.is_dir():
+            for wt_entry in sorted(worktrees_root.iterdir(), key=lambda p: p.name):
+                if wt_entry.is_dir() and wt_entry.name not in all_metas:
+                    candidate_ids.append(wt_entry.name)
+    else:
+        candidate_ids = target_ids
+
+    for rid in candidate_ids:
+        meta_pair = all_metas.get(rid)
+        fallback_wt = worktrees_root / rid
+        if meta_pair is None and not fallback_wt.exists():
+            if not clean_all:
+                msg = f"Run not found: {rid}"
+                errors.append(msg)
+                sys.stderr.write(f"Error: {msg}\n")
+            continue
+
+        mdata = meta_pair[1] if meta_pair is not None else {}
+        wt_raw = mdata.get("worktree_path")
+        if not isinstance(wt_raw, str) or not wt_raw:
+            if fallback_wt.is_dir():
+                wt_raw = str(fallback_wt)
+            else:
+                if not clean_all:
+                    skipped.append({"run_id": rid, "reason": "no_worktree"})
+                continue
+
+        wt_resolved_str = str(Path(wt_raw).resolve())
+        if wt_resolved_str in processed_wt_paths:
+            if mdata.get("worktree_cleaned") and rid not in cleaned_ids:
+                cleaned_ids.append(rid)
+            continue
+
+        if mdata.get("worktree_cleaned") and not os.path.exists(wt_raw):
+            if not clean_all:
+                skipped.append({"run_id": rid, "worktree_path": wt_raw, "reason": "already_cleaned"})
+            continue
+
+        # Check whether any run sharing this worktree is still actively running
+        sharing_runs = [
+            (other_rid, other_mfile, other_meta)
+            for other_rid, (other_mfile, other_meta) in all_metas.items()
+            if isinstance(other_meta.get("worktree_path"), str)
+            and other_meta["worktree_path"]
+            and str(Path(other_meta["worktree_path"]).resolve()) == wt_resolved_str
+        ]
+        active_holders = [other_rid for other_rid, _, other_meta in sharing_runs if is_meta_run_active(other_meta)]
+        if active_holders and not force:
+            skipped.append(
+                {
+                    "run_id": rid,
+                    "worktree_path": wt_raw,
+                    "reason": "active_run",
+                    "active_runs": active_holders,
+                }
+            )
+            if not clean_all:
+                msg = f"Run {active_holders[0]} is still active; cancel it first or pass --force."
+                errors.append(msg)
+                sys.stderr.write(f"Error: {msg}\n")
+            continue
+
+        src_root = mdata.get("source_repo_root") if isinstance(mdata.get("source_repo_root"), str) else None
+        if not src_root:
+            for _, _, other_meta in sharing_runs:
+                if isinstance(other_meta.get("source_repo_root"), str) and other_meta["source_repo_root"]:
+                    src_root = other_meta["source_repo_root"]
+                    break
+        if not src_root or not os.path.isdir(src_root):
+            src_root = infer_source_repo_from_worktree(Path(wt_raw))
+
+        wt_branch = mdata.get("worktree_branch") if isinstance(mdata.get("worktree_branch"), str) else None
+        if not wt_branch:
+            for _, _, other_meta in sharing_runs:
+                if isinstance(other_meta.get("worktree_branch"), str) and other_meta["worktree_branch"]:
+                    wt_branch = other_meta["worktree_branch"]
+                    break
+        if not wt_branch and fallback_wt.name == rid:
+            wt_branch = f"codex-delegate/{rid}"
+
+        if src_root and Path(src_root).resolve() == Path(wt_raw).resolve():
+            msg = f"Refusing to delete primary repository root {src_root!r}."
+            errors.append(msg)
+            sys.stderr.write(f"Error: {msg}\n")
+            continue
+
+        wt_under_cache = Path(wt_raw).resolve().is_relative_to(worktrees_root.resolve())
+        if src_root and os.path.isdir(src_root):
+            if os.path.exists(wt_raw):
+                rm_res = run_git(["worktree", "remove", "--force", wt_raw], cwd=src_root)
+                if rm_res.returncode != 0 and wt_under_cache:
+                    shutil.rmtree(wt_raw, ignore_errors=True)
+            run_git(["worktree", "prune"], cwd=src_root)
+            if wt_branch and wt_branch.startswith("codex-delegate/"):
+                run_git(["branch", "-D", wt_branch], cwd=src_root)
+        elif os.path.exists(wt_raw) and wt_under_cache:
+            shutil.rmtree(wt_raw, ignore_errors=True)
+
+        if os.path.exists(wt_raw):
+            msg = f"Failed to remove worktree directory: {wt_raw}"
+            errors.append(msg)
+            sys.stderr.write(f"Error: {msg}\n")
+            continue
+
+        processed_wt_paths.add(wt_resolved_str)
+        cleaned_worktrees.append(wt_raw)
+        cleaned_at = utc_now_iso()
+        if sharing_runs:
+            for other_rid, other_mfile, other_meta in sharing_runs:
+                other_meta["worktree_cleaned"] = True
+                other_meta["worktree_cleaned_at"] = cleaned_at
+                write_json_atomic(other_mfile, other_meta)
+                if other_rid not in cleaned_ids:
+                    cleaned_ids.append(other_rid)
+        else:
+            cleaned_ids.append(rid)
+
+    ok = len(errors) == 0
+    payload = {
+        "ok": ok,
+        "cleaned": cleaned_ids,
+        "cleaned_worktrees": cleaned_worktrees,
+        "skipped": skipped,
+        "errors": errors,
+    }
+    sys.stdout.write(json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
+    return 0 if ok else 1
 
 
 def add_execution_arguments(sub: argparse.ArgumentParser) -> None:
@@ -1041,6 +1963,28 @@ def add_execution_arguments(sub: argparse.ArgumentParser) -> None:
         help="Codex config override key=value (repeatable; sandbox_mode is disallowed).",
     )
     sub.add_argument("--timeout", type=float, default=None, help="Optional timeout in seconds (default: unbounded).")
+
+
+def add_write_arguments(sub: argparse.ArgumentParser) -> None:
+    sub.add_argument(
+        "--write",
+        action="store_true",
+        help="Authorize workspace mutations (isolated in a Git worktree by default unless --in-place is set).",
+    )
+    sub.add_argument(
+        "--in-place",
+        action="store_true",
+        help="With --write, mutate the target working directory directly instead of creating a Git worktree.",
+    )
+    sub.add_argument(
+        "--worktree-path",
+        help="With --write, reuse an existing delegated Git worktree path.",
+    )
+    sub.add_argument(
+        "--new-worktree",
+        action="store_true",
+        help="With --write on reply/fork, create a fresh Git worktree instead of reusing the thread's worktree.",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1072,9 +2016,15 @@ def build_parser() -> argparse.ArgumentParser:
     start_parser = subparsers.add_parser(
         "start",
         parents=[common],
-        help="Start a new read-only Codex Thread.",
+        help="Start a new Codex Thread (read-only by default; isolated Git worktree with --write).",
     )
     add_execution_arguments(start_parser)
+    add_write_arguments(start_parser)
+    start_parser.add_argument(
+        "--fresh",
+        action="store_true",
+        help="Explicitly confirm starting a brand-new Codex Thread.",
+    )
     start_parser.add_argument(
         "stdin_marker",
         nargs="?",
@@ -1085,11 +2035,12 @@ def build_parser() -> argparse.ArgumentParser:
     reply_parser = subparsers.add_parser(
         "reply",
         parents=[common],
-        help="Continue an existing Codex Thread in read-only mode.",
+        help="Continue an existing Codex Thread (read-only by default; isolated Git worktree with --write).",
     )
     reply_parser.add_argument("--thread-id", dest="thread_id_opt", help="Target Codex Thread ID (or 'last').")
     reply_parser.add_argument("--last", action="store_true", help="Resume the most recent Codex Thread.")
     add_execution_arguments(reply_parser)
+    add_write_arguments(reply_parser)
     reply_parser.add_argument(
         "pos_args",
         nargs="*",
@@ -1099,15 +2050,93 @@ def build_parser() -> argparse.ArgumentParser:
     fork_parser = subparsers.add_parser(
         "fork",
         parents=[common],
-        help="Fork an existing Codex Thread into a new read-only Codex Thread.",
+        help="Fork an existing Codex Thread into a new Codex Thread.",
     )
     fork_parser.add_argument("--thread-id", dest="thread_id_opt", help="Source Codex Thread ID to fork.")
     add_execution_arguments(fork_parser)
+    add_write_arguments(fork_parser)
     fork_parser.add_argument(
         "pos_args",
         nargs="*",
         help="Source <thread_id> and optional '-' stdin marker.",
     )
+
+    review_parser = subparsers.add_parser(
+        "review",
+        parents=[common],
+        help="Run a read-only Codex code review (--uncommitted, --base, --commit, or custom instructions).",
+    )
+    add_execution_arguments(review_parser)
+    review_parser.add_argument(
+        "--uncommitted",
+        action="store_true",
+        help="Review staged, unstaged, and untracked changes (default when no target or prompt is passed).",
+    )
+    review_parser.add_argument("--base", help="Review changes against the given base branch/ref.")
+    review_parser.add_argument("--commit", help="Review changes introduced by a commit SHA.")
+    review_parser.add_argument("--title", help="Optional commit/PR title to display in the review summary.")
+    review_parser.add_argument(
+        "--fresh",
+        action="store_true",
+        help="Explicitly confirm running in a fresh read-only Codex Thread.",
+    )
+    review_parser.add_argument(
+        "stdin_marker",
+        nargs="?",
+        default=None,
+        help="Optional '-' marker indicating custom review instructions should be read from stdin.",
+    )
+
+    adv_parser = subparsers.add_parser(
+        "adversarial-review",
+        parents=[common],
+        help="Run a fresh read-only skeptical architecture/risk review with file:line grounding and optional --spec.",
+    )
+    add_execution_arguments(adv_parser)
+    adv_parser.add_argument(
+        "--spec",
+        help="Optional specification or Resolution Brief file path to verify the diff against.",
+    )
+    adv_parser.add_argument(
+        "--uncommitted",
+        action="store_true",
+        help="Focus review on staged, unstaged, and untracked working-tree changes.",
+    )
+    adv_parser.add_argument("--base", help="Focus review on changes against the given base branch/ref.")
+    adv_parser.add_argument("--commit", help="Focus review on changes introduced by a commit SHA.")
+    adv_parser.add_argument(
+        "--fresh",
+        action="store_true",
+        default=True,
+        help="Run in a brand-new fresh Codex Thread (always enforced on adversarial-review per ADR-0002).",
+    )
+    adv_parser.add_argument(
+        "stdin_marker",
+        nargs="?",
+        default=None,
+        help="Optional '-' marker indicating additional focus instructions should be read from stdin.",
+    )
+
+    cancel_parser = subparsers.add_parser(
+        "cancel",
+        parents=[common],
+        help="Terminate active Codex run process groups cleanly and mark meta.json cancelled.",
+    )
+    cancel_parser.add_argument("--run-id", dest="run_id_opt", help="Specific active run_id to cancel.")
+    cancel_parser.add_argument("--all", action="store_true", help="Cancel all actively running Codex runs.")
+    cancel_parser.add_argument("--json", action="store_true", help="Emit JSON output (default).")
+    cancel_parser.add_argument("run_ids", nargs="*", help="One or more active <run_id> values to cancel.")
+
+    cleanup_parser = subparsers.add_parser(
+        "cleanup",
+        parents=[common],
+        help="Remove temporary delegated Git worktrees safely without harming the primary checkout.",
+    )
+    cleanup_parser.add_argument("--run-id", dest="run_id_opt", help="Specific run_id worktree to clean up.")
+    cleanup_parser.add_argument("--all", action="store_true", help="Clean up all inactive delegated worktrees.")
+    cleanup_parser.add_argument("--force", action="store_true", help="Force removal even if run is marked active.")
+    cleanup_parser.add_argument("--json", action="store_true", help="Emit JSON output (default).")
+    cleanup_parser.add_argument("run_ids", nargs="*", help="One or more <run_id> values to clean up.")
     return parser
 
 
@@ -1116,7 +2145,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = parser.parse_args(argv)
     if args.subcommand == "status":
         return handle_status(args)
-    if args.subcommand in ("start", "reply", "fork"):
+    if args.subcommand == "cancel":
+        return handle_cancel(args)
+    if args.subcommand == "cleanup":
+        return handle_cleanup(args)
+    if args.subcommand in ("start", "reply", "fork", "review", "adversarial-review"):
         return execute_codex_run(args)
     parser.error(f"Unknown subcommand: {args.subcommand}")
     return 2

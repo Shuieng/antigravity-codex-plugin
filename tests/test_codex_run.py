@@ -218,10 +218,14 @@ capture_path = os.environ.get("FAKE_CODEX_CAPTURE")
 stdin_data = sys.stdin.read() if not sys.stdin.isatty() else ""
 
 out_file = None
+cwd_override = None
 for idx, arg in enumerate(argv):
     if arg in ("-o", "--output-last-message") and idx + 1 < len(argv):
         out_file = argv[idx + 1]
-        break
+    elif arg in ("-C", "--cd") and idx + 1 < len(argv):
+        cwd_override = argv[idx + 1]
+
+effective_dir = Path(cwd_override) if cwd_override else Path(os.getcwd())
 
 if capture_path:
     Path(capture_path).write_text(
@@ -229,6 +233,7 @@ if capture_path:
             {{
                 "argv": argv,
                 "cwd": os.getcwd(),
+                "effective_dir": str(effective_dir),
                 "stdin": stdin_data,
                 "out_file": out_file,
             }},
@@ -236,6 +241,12 @@ if capture_path:
         ),
         encoding="utf-8",
     )
+
+write_rel = os.environ.get("FAKE_CODEX_WRITE_RELPATH")
+if write_rel:
+    target_write = effective_dir / write_rel
+    target_write.parent.mkdir(parents=True, exist_ok=True)
+    target_write.write_text(os.environ.get("FAKE_CODEX_WRITE_CONTENT", "written\\n"), encoding="utf-8")
 
 grandchild_pid_file = os.environ.get("FAKE_CODEX_SPAWN_SLEEP_PID_FILE")
 if grandchild_pid_file:
@@ -827,6 +838,661 @@ def test_default_xdg_cache_resolution_and_jsonl_message_fallback(tmp_path: Path)
     res_xdg = run_cli(["start", "--prompt", "Check XDG cache fallback"], env=env_xdg)
     assert res_xdg.returncode == 0, res_xdg.stderr
     assert len(list((xdg_dir / "codex-delegate" / "runs").iterdir())) == 1
+
+
+def init_git_repo(repo_dir: Path) -> Path:
+    repo_dir.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init"], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo_dir, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=repo_dir, check=True)
+    pkg_dir = repo_dir / "pkg"
+    pkg_dir.mkdir(parents=True, exist_ok=True)
+    (pkg_dir / "mod.py").write_text("VALUE = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "initial"], cwd=repo_dir, check=True, capture_output=True)
+    return repo_dir
+
+
+def extract_run_id(stdout: str) -> str:
+    import re
+
+    m = re.search(r"run_id=([^\s|\]]+)", stdout.splitlines()[0])
+    assert m is not None, f"Missing run_id in header: {stdout.splitlines()[0]!r}"
+    return m.group(1)
+
+
+def test_write_mode_isolates_in_git_worktree_reuses_thread_worktree_and_guards_non_git(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    fake_codex = make_fake_codex(home / ".local" / "bin" / "codex")
+    cache_dir = tmp_path / "cache"
+    capture_file = tmp_path / "capture.json"
+    repo_dir = init_git_repo(tmp_path / "primary_repo")
+    thread_id = "0195f3a0-2222-7333-8444-555566667777"
+
+    base_env = {
+        "HOME": str(home),
+        "PATH": f"{fake_codex.parent}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+        "CODEX_DELEGATE_CACHE_DIR": str(cache_dir),
+        "FAKE_CODEX_CAPTURE": str(capture_file),
+        "FAKE_CODEX_THREAD_ID": thread_id,
+    }
+
+    # 1. `start --write` inside a subdirectory of a Git repo isolates edits in <cache>/worktrees/<run_id>
+    env_w1 = {
+        **base_env,
+        "FAKE_CODEX_WRITE_RELPATH": "helper.py",
+        "FAKE_CODEX_WRITE_CONTENT": "def helper():\n    return 42\n",
+    }
+    res_w1 = run_cli(
+        ["start", "--write", "--cwd", str(repo_dir / "pkg"), "--prompt", "Create helper.py"],
+        env=env_w1,
+    )
+    assert res_w1.returncode == 0, res_w1.stderr
+
+    start_runs = sorted((cache_dir / "runs").glob("*-start-*"))
+    assert len(start_runs) == 1
+    start_meta = json.loads((start_runs[0] / "meta.json").read_text(encoding="utf-8"))
+    expected_wt = cache_dir / "worktrees" / start_meta["run_id"]
+
+    assert start_meta["sandbox_mode"] == "workspace-write"
+    assert start_meta["write_mode"] == "worktree"
+    assert start_meta["worktree_path"] == str(expected_wt)
+    assert start_meta["worktree_branch"] == f"codex-delegate/{start_meta['run_id']}"
+    assert Path(start_meta["source_repo_root"]).resolve() == repo_dir.resolve()
+    assert f"worktree={expected_wt}" in res_w1.stdout.splitlines()[0]
+
+    cap_w1 = json.loads(capture_file.read_text(encoding="utf-8"))
+    argv_w1 = cap_w1["argv"]
+    assert argv_w1[argv_w1.index("-s") + 1] == "workspace-write"
+    assert "--dangerously-bypass-approvals-and-sandbox" not in argv_w1
+    assert "danger-full-access" not in argv_w1
+    assert Path(cap_w1["effective_dir"]).resolve() == (expected_wt / "pkg").resolve()
+
+    # Worktree received the file while primary checkout stayed completely clean
+    assert (expected_wt / "pkg" / "helper.py").read_text(encoding="utf-8") == "def helper():\n    return 42\n"
+    assert not (repo_dir / "pkg" / "helper.py").exists()
+    primary_status = subprocess.run(
+        ["git", "status", "--porcelain"], cwd=repo_dir, check=True, capture_output=True, text=True
+    )
+    assert primary_status.stdout == ""
+
+    # 2. `reply --write` on the same thread reuses the live worktree by default
+    env_w2 = {
+        **base_env,
+        "FAKE_CODEX_WRITE_RELPATH": "second.py",
+        "FAKE_CODEX_WRITE_CONTENT": "SECOND = True\n",
+    }
+    res_w2 = run_cli(
+        ["reply", thread_id, "--write", "--prompt", "Add second.py in same worktree"],
+        env=env_w2,
+    )
+    assert res_w2.returncode == 0, res_w2.stderr
+    cap_w2 = json.loads(capture_file.read_text(encoding="utf-8"))
+    assert 'sandbox_mode="workspace-write"' in cap_w2["argv"]
+    assert Path(cap_w2["effective_dir"]).resolve() == (expected_wt / "pkg").resolve()
+    assert (expected_wt / "pkg" / "helper.py").is_file()
+    assert (expected_wt / "pkg" / "second.py").is_file()
+    assert f"worktree={expected_wt}" in res_w2.stdout.splitlines()[0]
+
+    # 3. `fork --write --new-worktree` allocates a fresh isolated worktree
+    env_w3 = {
+        **base_env,
+        "FAKE_CODEX_THREAD_ID": "0195f3a0-fork-7333-8444-555566668888",
+        "FAKE_CODEX_WRITE_RELPATH": "fork_only.py",
+        "FAKE_CODEX_WRITE_CONTENT": "FORK = 1\n",
+    }
+    res_w3 = run_cli(
+        ["fork", thread_id, "--write", "--new-worktree", "--cwd", str(repo_dir), "--prompt", "Fork into fresh wt"],
+        env=env_w3,
+    )
+    assert res_w3.returncode == 0, res_w3.stderr
+    fork_runs = sorted((cache_dir / "runs").glob("*-fork-*"))
+    assert len(fork_runs) == 1
+    fork_meta = json.loads((fork_runs[0] / "meta.json").read_text(encoding="utf-8"))
+    fork_wt = Path(fork_meta["worktree_path"])
+    assert fork_wt != expected_wt
+    assert (fork_wt / "fork_only.py").is_file()
+    assert not (expected_wt / "fork_only.py").exists()
+
+    # 4. Non-Git directory rejects `--write` without `--in-place` before invoking codex
+    non_git_dir = tmp_path / "plain_non_git"
+    non_git_dir.mkdir()
+    capture_file.unlink(missing_ok=True)
+    res_nongit = run_cli(
+        ["start", "--write", "--cwd", str(non_git_dir), "--prompt", "Should fail fast"],
+        env={**base_env, "FAKE_CODEX_WRITE_RELPATH": "oops.txt"},
+    )
+    assert res_nongit.returncode != 0
+    assert "--in-place" in res_nongit.stderr
+    assert "worktree" in res_nongit.stderr.lower()
+    assert not capture_file.exists(), "Codex must not be launched when non-Git --write check fails"
+    assert not (non_git_dir / "oops.txt").exists()
+
+    # `--in-place` without `--write` and `--dangerously-bypass-approvals-and-sandbox` are rejected
+    res_inplace_only = run_cli(["start", "--in-place", "--cwd", str(non_git_dir), "--prompt", "No write flag"], env=base_env)
+    assert res_inplace_only.returncode != 0
+    res_bypass = run_cli(
+        ["start", "--dangerously-bypass-approvals-and-sandbox", "--prompt", "Forbidden bypass"],
+        env=base_env,
+    )
+    assert res_bypass.returncode != 0
+
+    wt_count_before = len(list((cache_dir / "worktrees").iterdir()))
+    res_bad_cfg = run_cli(
+        ["start", "--write", "--cwd", str(repo_dir), "-c", 'sandbox_mode="danger-full-access"', "--prompt", "Bad cfg"],
+        env=base_env,
+    )
+    assert res_bad_cfg.returncode != 0
+    assert len(list((cache_dir / "worktrees").iterdir())) == wt_count_before, "Failed config validation must roll back worktree"
+
+    # 5. Explicit `--write --in-place` runs directly in target directory
+    res_inplace = run_cli(
+        ["start", "--write", "--in-place", "--cwd", str(non_git_dir), "--prompt", "Authorized in-place write"],
+        env={**base_env, "FAKE_CODEX_WRITE_RELPATH": "direct.txt", "FAKE_CODEX_WRITE_CONTENT": "in-place ok\n"},
+    )
+    assert res_inplace.returncode == 0, res_inplace.stderr
+    assert (non_git_dir / "direct.txt").read_text(encoding="utf-8") == "in-place ok\n"
+    inplace_run_id = extract_run_id(res_inplace.stdout)
+    inplace_meta = json.loads((cache_dir / "runs" / inplace_run_id / "meta.json").read_text(encoding="utf-8"))
+    assert inplace_meta["sandbox_mode"] == "workspace-write"
+    assert inplace_meta["write_mode"] == "in-place"
+    assert inplace_meta["worktree_path"] is None
+
+
+def test_cleanup_removes_delegated_worktrees_prunes_branches_and_protects_active_runs(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    fake_codex = make_fake_codex(home / ".local" / "bin" / "codex")
+    cache_dir = tmp_path / "cache"
+    repo_dir = init_git_repo(tmp_path / "repo")
+
+    env = {
+        "HOME": str(home),
+        "PATH": f"{fake_codex.parent}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+        "CODEX_DELEGATE_CACHE_DIR": str(cache_dir),
+        "FAKE_CODEX_WRITE_RELPATH": "pkg/dirty.py",
+        "FAKE_CODEX_WRITE_CONTENT": "DIRTY = True\n",
+    }
+
+    run_ids_created: list[str] = []
+    for idx in range(3):
+        res = run_cli(
+            ["start", "--write", "--cwd", str(repo_dir), "--prompt", f"Write run {idx}"],
+            env={**env, "FAKE_CODEX_THREAD_ID": f"0195f3a0-000{idx}-7000-8000-00000000000{idx}"},
+        )
+        assert res.returncode == 0, res.stderr
+        run_ids_created.append(extract_run_id(res.stdout))
+
+    run_dirs = [cache_dir / "runs" / rid for rid in run_ids_created]
+    assert len(run_dirs) == 3
+    metas = [json.loads((d / "meta.json").read_text(encoding="utf-8")) for d in run_dirs]
+    run_a, run_b, run_c = [m["run_id"] for m in metas]
+    wt_a, wt_b, wt_c = [Path(m["worktree_path"]) for m in metas]
+    br_a, br_b, br_c = [m["worktree_branch"] for m in metas]
+
+    # Mark run_c as actively running with a live PID
+    meta_c_path = run_dirs[2] / "meta.json"
+    meta_c_data = json.loads(meta_c_path.read_text(encoding="utf-8"))
+    meta_c_data["status"] = "running"
+    meta_c_data["pid"] = os.getpid()
+    meta_c_path.write_text(json.dumps(meta_c_data, indent=2), encoding="utf-8")
+
+    # 1. `cleanup <run_a>` removes dirty worktree, prunes worktree metadata, deletes temp branch, updates meta.json
+    res_clean_a = run_cli(["cleanup", run_a], env=env)
+    assert res_clean_a.returncode == 0, res_clean_a.stderr
+    payload_a = json.loads(res_clean_a.stdout)
+    assert payload_a["ok"] is True
+    assert run_a in payload_a["cleaned"]
+    assert not wt_a.exists()
+    assert wt_b.is_dir() and wt_c.is_dir()
+
+    branches_after_a = subprocess.run(
+        ["git", "branch", "--list"], cwd=repo_dir, check=True, capture_output=True, text=True
+    ).stdout
+    assert br_a not in branches_after_a
+    assert br_b in branches_after_a
+
+    updated_meta_a = json.loads((run_dirs[0] / "meta.json").read_text(encoding="utf-8"))
+    assert updated_meta_a["worktree_cleaned"] is True
+
+    # 2. Explicit `cleanup <run_c>` refuses while run_c has an active PID unless --force is passed
+    res_refuse_c = run_cli(["cleanup", run_c], env=env)
+    assert res_refuse_c.returncode != 0
+    assert wt_c.is_dir()
+
+    # 3. `cleanup --all` cleans inactive wt_b while safely skipping active wt_c
+    res_all = run_cli(["cleanup", "--all"], env=env)
+    assert res_all.returncode == 0, res_all.stderr
+    payload_all = json.loads(res_all.stdout)
+    assert run_b in payload_all["cleaned"]
+    assert any(item["run_id"] == run_c for item in payload_all["skipped"])
+    assert not wt_b.exists()
+    assert wt_c.is_dir()
+
+    # 4. `cleanup <run_c> --force` cleans wt_c even when marked running
+    res_force_c = run_cli(["cleanup", run_c, "--force"], env=env)
+    assert res_force_c.returncode == 0, res_force_c.stderr
+    assert not wt_c.exists()
+    updated_meta_c = json.loads(meta_c_path.read_text(encoding="utf-8"))
+    assert updated_meta_c["worktree_cleaned"] is True
+
+    branches_final = subprocess.run(
+        ["git", "branch", "--list"], cwd=repo_dir, check=True, capture_output=True, text=True
+    ).stdout
+    assert br_b not in branches_final and br_c not in branches_final
+    wt_list = subprocess.run(
+        ["git", "worktree", "list", "--porcelain"], cwd=repo_dir, check=True, capture_output=True, text=True
+    ).stdout
+    assert str(wt_a) not in wt_list and str(wt_b) not in wt_list and str(wt_c) not in wt_list
+    assert (repo_dir / "pkg" / "mod.py").read_text(encoding="utf-8") == "VALUE = 1\n"
+
+    # Missing target or unknown run_id returns non-zero
+    assert run_cli(["cleanup"], env=env).returncode != 0
+    assert run_cli(["cleanup", "nonexistent-run-id"], env=env).returncode != 0
+
+
+def wait_for_running_run(runs_dir: Path, grandchild_pid_file: Path, *, existing_ids: set[str]) -> tuple[Path, dict]:
+    import time
+
+    deadline = time.monotonic() + 8.0
+    while time.monotonic() < deadline:
+        if grandchild_pid_file.is_file() and grandchild_pid_file.read_text(encoding="utf-8").strip():
+            if runs_dir.is_dir():
+                for d in runs_dir.iterdir():
+                    if d.name in existing_ids or not (d / "meta.json").is_file():
+                        continue
+                    try:
+                        m = json.loads((d / "meta.json").read_text(encoding="utf-8"))
+                    except (OSError, json.JSONDecodeError):
+                        continue
+                    if m.get("status") == "running" and isinstance(m.get("pid"), int):
+                        return d, m
+        time.sleep(0.05)
+    raise AssertionError("Timed out waiting for background codex_run.py to enter running state")
+
+
+def test_cancel_subcommand_and_signals_kill_entire_process_group_and_update_meta(tmp_path: Path) -> None:
+    import signal
+
+    home = tmp_path / "home"
+    home.mkdir()
+    fake_codex = make_fake_codex(home / ".local" / "bin" / "codex")
+    cache_dir = tmp_path / "cache"
+    runs_dir = cache_dir / "runs"
+
+    base_env = {
+        "HOME": str(home),
+        "PATH": f"{fake_codex.parent}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+        "CODEX_DELEGATE_CACHE_DIR": str(cache_dir),
+    }
+
+    # Seed one completed succeeded run to ensure cancel never clobbers completed runs
+    ok_res = run_cli(["start", "--prompt", "Quick completed run"], env=base_env)
+    assert ok_res.returncode == 0
+    completed_dir = next(runs_dir.iterdir())
+    completed_id = completed_dir.name
+
+    # 1. Live background run cancelled via `codex_run.py cancel <run_id>`
+    gc1_file = tmp_path / "gc1.pid"
+    env_slow1 = {
+        **base_env,
+        "FAKE_CODEX_SPAWN_SLEEP_PID_FILE": str(gc1_file),
+        "FAKE_CODEX_SLEEP_SECONDS": "60",
+    }
+    bg1 = subprocess.Popen(
+        [sys.executable, str(SCRIPT_PATH), "start", "--prompt", "Long background run 1"],
+        env=env_slow1,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        run1_dir, meta1_running = wait_for_running_run(runs_dir, gc1_file, existing_ids={completed_id})
+        run1_id = meta1_running["run_id"]
+        codex1_pid = int(meta1_running["pid"])
+        gc1_pid = int(gc1_file.read_text(encoding="utf-8").strip())
+        assert pid_is_alive(codex1_pid) and pid_is_alive(gc1_pid)
+
+        cancel_res = run_cli(["cancel", run1_id], env=base_env)
+        assert cancel_res.returncode == 0, cancel_res.stderr
+        cancel_payload = json.loads(cancel_res.stdout)
+        assert cancel_payload["ok"] is True
+        assert run1_id in cancel_payload["cancelled"]
+
+        out1, _ = bg1.communicate(timeout=5)
+        assert bg1.returncode != 0
+        assert "status=cancelled" in out1
+        assert not pid_is_alive(codex1_pid)
+        assert not pid_is_alive(gc1_pid)
+
+        meta1_final = json.loads((run1_dir / "meta.json").read_text(encoding="utf-8"))
+        assert meta1_final["status"] == "cancelled"
+    finally:
+        if bg1.poll() is None:
+            bg1.kill()
+            bg1.wait(timeout=2)
+
+    # 2. Direct SIGTERM sent to a running `codex_run.py` wrapper kills child + grandchild and records cancelled
+    gc2_file = tmp_path / "gc2.pid"
+    env_slow2 = {
+        **base_env,
+        "FAKE_CODEX_SPAWN_SLEEP_PID_FILE": str(gc2_file),
+        "FAKE_CODEX_SLEEP_SECONDS": "60",
+    }
+    bg2 = subprocess.Popen(
+        [sys.executable, str(SCRIPT_PATH), "start", "--prompt", "Long background run 2"],
+        env=env_slow2,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        run2_dir, meta2_running = wait_for_running_run(
+            runs_dir, gc2_file, existing_ids={completed_id, run1_id}
+        )
+        run2_id = meta2_running["run_id"]
+        codex2_pid = int(meta2_running["pid"])
+        gc2_pid = int(gc2_file.read_text(encoding="utf-8").strip())
+
+        os.kill(bg2.pid, signal.SIGTERM)
+        out2, _ = bg2.communicate(timeout=5)
+        assert bg2.returncode != 0
+        assert "status=cancelled" in out2
+        assert not pid_is_alive(codex2_pid)
+        assert not pid_is_alive(gc2_pid)
+
+        meta2_final = json.loads((run2_dir / "meta.json").read_text(encoding="utf-8"))
+        assert meta2_final["status"] == "cancelled"
+    finally:
+        if bg2.poll() is None:
+            bg2.kill()
+            bg2.wait(timeout=2)
+
+    # 3. `cancel --all` terminates active runs while leaving completed runs intact
+    gc3_file = tmp_path / "gc3.pid"
+    env_slow3 = {
+        **base_env,
+        "FAKE_CODEX_SPAWN_SLEEP_PID_FILE": str(gc3_file),
+        "FAKE_CODEX_SLEEP_SECONDS": "60",
+    }
+    bg3 = subprocess.Popen(
+        [sys.executable, str(SCRIPT_PATH), "start", "--prompt", "Long background run 3"],
+        env=env_slow3,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        run3_dir, meta3_running = wait_for_running_run(
+            runs_dir, gc3_file, existing_ids={completed_id, run1_id, run2_id}
+        )
+        run3_id = meta3_running["run_id"]
+        gc3_pid = int(gc3_file.read_text(encoding="utf-8").strip())
+
+        cancel_all_res = run_cli(["cancel", "--all"], env=base_env)
+        assert cancel_all_res.returncode == 0, cancel_all_res.stderr
+        all_payload = json.loads(cancel_all_res.stdout)
+        assert run3_id in all_payload["cancelled"]
+
+        bg3.communicate(timeout=5)
+        assert not pid_is_alive(gc3_pid)
+        assert json.loads((run3_dir / "meta.json").read_text(encoding="utf-8"))["status"] == "cancelled"
+    finally:
+        if bg3.poll() is None:
+            bg3.kill()
+            bg3.wait(timeout=2)
+
+    # Completed run remains status == "succeeded" even if explicitly passed to cancel
+    res_done = run_cli(["cancel", completed_id], env=base_env)
+    assert res_done.returncode == 0
+    done_payload = json.loads(res_done.stdout)
+    assert completed_id in done_payload["already_finished"]
+    assert json.loads((completed_dir / "meta.json").read_text(encoding="utf-8"))["status"] == "succeeded"
+
+    # Missing arguments or unknown run_id returns non-zero
+    assert run_cli(["cancel"], env=base_env).returncode != 0
+    assert run_cli(["cancel", "nonexistent-run-id"], env=base_env).returncode != 0
+
+
+def test_review_supports_targets_defaults_to_uncommitted_and_enforces_mutual_exclusivity(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    codex_cfg = home / ".codex" / "config.toml"
+    codex_cfg.parent.mkdir(parents=True)
+    codex_cfg.write_text('sandbox_mode = "workspace-write"\n', encoding="utf-8")
+
+    fake_codex = make_fake_codex(home / ".local" / "bin" / "codex")
+    cache_dir = tmp_path / "cache"
+    capture_file = tmp_path / "capture.json"
+    repo_dir = init_git_repo(tmp_path / "repo")
+
+    env = {
+        "HOME": str(home),
+        "PATH": f"{fake_codex.parent}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+        "CODEX_DELEGATE_CACHE_DIR": str(cache_dir),
+        "FAKE_CODEX_CAPTURE": str(capture_file),
+        "FAKE_CODEX_RESPONSE": "No blocking defects found.",
+    }
+
+    # 1. Default `review` with no target or prompt defaults to `--uncommitted` in read-only mode
+    res_def = run_cli(["review", "--cwd", str(repo_dir)], env=env)
+    assert res_def.returncode == 0, res_def.stderr
+    cap_def = json.loads(capture_file.read_text(encoding="utf-8"))
+    argv_def = cap_def["argv"]
+    rev_idx = argv_def.index("review")
+    assert "-C" in argv_def[:rev_idx] and str(repo_dir) in argv_def[:rev_idx]
+    post_rev = argv_def[rev_idx + 1 :]
+    assert "--json" in post_rev
+    assert "-o" in post_rev
+    assert 'sandbox_mode="read-only"' in post_rev
+    assert "--uncommitted" in post_rev
+    assert "-" not in post_rev
+
+    # 2. `--base` + `--title`
+    res_base = run_cli(["review", "--cwd", str(repo_dir), "--base", "main", "--title", "Feat PR"], env=env)
+    assert res_base.returncode == 0, res_base.stderr
+    argv_base = json.loads(capture_file.read_text(encoding="utf-8"))["argv"]
+    assert "--base" in argv_base and argv_base[argv_base.index("--base") + 1] == "main"
+    assert "--title" in argv_base and argv_base[argv_base.index("--title") + 1] == "Feat PR"
+    assert "--uncommitted" not in argv_base
+
+    # 3. `--commit <sha>`
+    res_commit = run_cli(["review", "--cwd", str(repo_dir), "--commit", "deadbeef"], env=env)
+    assert res_commit.returncode == 0, res_commit.stderr
+    argv_commit = json.loads(capture_file.read_text(encoding="utf-8"))["argv"]
+    assert "--commit" in argv_commit and argv_commit[argv_commit.index("--commit") + 1] == "deadbeef"
+
+    # 4. Custom review prompt (via stdin or --prompt) passes `-` without `--uncommitted`
+    res_custom = run_cli(["review", "--cwd", str(repo_dir)], env=env, input_text="Audit error handling")
+    assert res_custom.returncode == 0, res_custom.stderr
+    cap_custom = json.loads(capture_file.read_text(encoding="utf-8"))
+    assert "--uncommitted" not in cap_custom["argv"]
+    assert cap_custom["argv"][-1] == "-"
+    assert cap_custom["stdin"] == "Audit error handling"
+
+    # 5. Mutual exclusivity: combining diff target flags or combining diff target + custom prompt fails fast
+    capture_file.unlink(missing_ok=True)
+    assert run_cli(["review", "--uncommitted", "--base", "main"], env=env).returncode != 0
+    assert run_cli(["review", "--base", "main", "--commit", "deadbeef"], env=env).returncode != 0
+    assert run_cli(["review", "--uncommitted", "--prompt", "Custom prompt"], env=env).returncode != 0
+    assert run_cli(["review", "--base", "main"], env=env, input_text="Piped custom prompt").returncode != 0
+    assert run_cli(["review", "--write"], env=env).returncode != 0
+    assert not capture_file.exists()
+
+
+def test_adversarial_review_enforces_fresh_readonly_thread_embeds_spec_and_xml_grounding_contract(
+    tmp_path: Path,
+) -> None:
+    import xml.etree.ElementTree as ET
+
+    home = tmp_path / "home"
+    home.mkdir()
+    fake_codex = make_fake_codex(home / ".local" / "bin" / "codex")
+    cache_dir = tmp_path / "cache"
+    capture_file = tmp_path / "capture.json"
+    repo_dir = init_git_repo(tmp_path / "repo")
+
+    spec_file = tmp_path / "resolution_brief.md"
+    spec_content = (
+        "# Resolution Brief\n\n"
+        "## Final Decisions\n"
+        "- [Grounded: pkg/mod.py:1] Enforce strict atomic writes and process-group teardown.\n"
+    )
+    spec_file.write_text(spec_content, encoding="utf-8")
+
+    env = {
+        "HOME": str(home),
+        "PATH": f"{fake_codex.parent}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+        "CODEX_DELEGATE_CACHE_DIR": str(cache_dir),
+        "FAKE_CODEX_CAPTURE": str(capture_file),
+        "FAKE_CODEX_RESPONSE": "[P1 / High] pkg/mod.py:1 — Missing fsync on fallback path.\n\nVerdict: CHANGES_REQUIRED",
+    }
+
+    # 1. Exact roundtable post-implementation invocation: `adversarial-review --fresh --spec <brief> --cwd <repo>`
+    res_spec = run_cli(
+        ["adversarial-review", "--fresh", "--spec", str(spec_file), "--cwd", str(repo_dir)],
+        env=env,
+    )
+    assert res_spec.returncode == 0, res_spec.stderr
+
+    cap = json.loads(capture_file.read_text(encoding="utf-8"))
+    argv = cap["argv"]
+    assert argv[0] == "exec"
+    assert "resume" not in argv and "fork" not in argv and "review" not in argv
+    assert argv[argv.index("-s") + 1] == "read-only"
+    assert argv[-1] == "-"
+
+    xml_prompt = cap["stdin"]
+    # Wrap in root tag to verify well-formed XML structure even when spec has `<` or `&`
+    wrapped_root = ET.fromstring(f"<adversarial_review_envelope>\n{xml_prompt}\n</adversarial_review_envelope>")
+    child_tags = [elem.tag for elem in wrapped_root]
+    for required_tag in (
+        "task",
+        "review_target",
+        "specification",
+        "anti_sycophancy_rules",
+        "grounding_rules",
+        "dig_deeper_nudge",
+    ):
+        assert required_tag in child_tags, f"Missing <{required_tag}> in adversarial-review XML prompt"
+
+    spec_elem = wrapped_root.find("specification")
+    assert spec_elem is not None
+    assert spec_elem.attrib.get("path") == str(spec_file.resolve())
+    assert "Enforce strict atomic writes" in (spec_elem.text or "")
+    grounding_text = "".join(wrapped_root.find("grounding_rules").itertext())  # type: ignore[union-attr]
+    assert "file:line" in grounding_text
+
+    # 2. Combining `--base`, `--spec` (with tricky XML chars `& < >`), and custom `--prompt` focus works cleanly
+    tricky_spec = tmp_path / "tricky_spec.md"
+    tricky_spec.write_text("Require x < 10 && y > 0 in `pkg/mod.py:1`.\n", encoding="utf-8")
+    res_combo = run_cli(
+        [
+            "adversarial-review",
+            "--cwd",
+            str(repo_dir),
+            "--base",
+            "main",
+            "--spec",
+            str(tricky_spec),
+            "--reasoning-effort",
+            "xhigh",
+            "--prompt",
+            "Focus on rollback hazards & signal races <SIGTERM>",
+        ],
+        env=env,
+    )
+    assert res_combo.returncode == 0, res_combo.stderr
+    cap_combo = json.loads(capture_file.read_text(encoding="utf-8"))
+    combo_root = ET.fromstring(f"<root>{cap_combo['stdin']}</root>")
+    target_text = "".join(combo_root.find("review_target").itertext())  # type: ignore[union-attr]
+    assert "main" in target_text
+    assert "Focus on rollback hazards & signal races <SIGTERM>" in cap_combo["stdin"] or "&lt;SIGTERM&gt;" in cap_combo["stdin"]
+
+    adv_runs = list((cache_dir / "runs").glob("*-adversarial-review-*"))
+    assert len(adv_runs) == 2
+    combo_run_id = extract_run_id(res_combo.stdout)
+    adv_meta = json.loads((cache_dir / "runs" / combo_run_id / "meta.json").read_text(encoding="utf-8"))
+    assert adv_meta["sandbox_mode"] == "read-only"
+    assert adv_meta["fresh_thread"] is True
+    assert adv_meta["spec_path"] == str(tricky_spec.resolve())
+
+    # 3. Missing `--spec` file, conflicting diff selectors, `--thread-id`, or `--write` are rejected
+    assert run_cli(["adversarial-review", "--spec", str(tmp_path / "missing.md")], env=env).returncode != 0
+    assert run_cli(["adversarial-review", "--uncommitted", "--base", "main"], env=env).returncode != 0
+    assert run_cli(["adversarial-review", "--thread-id", "0195f3a0-1111"], env=env).returncode != 0
+    assert run_cli(["adversarial-review", "--write"], env=env).returncode != 0
+
+
+def test_delegate_skill_md_and_runner_stdlib_contract() -> None:
+    import ast
+    import re
+
+    # 1. Verify codex_run.py uses strictly Python stdlib modules and never exposes sandbox-bypass flags
+    source = SCRIPT_PATH.read_text(encoding="utf-8")
+    tree = ast.parse(source, filename=str(SCRIPT_PATH))
+    imported_roots: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                imported_roots.add(alias.name.split(".")[0])
+        elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
+            imported_roots.add(node.module.split(".")[0])
+    non_stdlib = imported_roots - sys.stdlib_module_names
+    assert not non_stdlib, f"Third-party imports forbidden in codex_run.py: {non_stdlib}"
+    assert "--dangerously-bypass-approvals-and-sandbox" not in source
+
+    # 2. Verify skills/codex-delegate/SKILL.md structure, bilingual triggers, and protocol guidance
+    skill_md = REPO_ROOT / "skills" / "codex-delegate" / "SKILL.md"
+    assert skill_md.is_file(), "skills/codex-delegate/SKILL.md must exist"
+    raw = skill_md.read_text(encoding="utf-8")
+    assert "/home/" not in raw and "/Users/" not in raw
+
+    fm_match = re.match(r"^---\n(.*?)\n---\n(.*)$", raw, flags=re.DOTALL)
+    assert fm_match is not None, "SKILL.md must start with valid YAML frontmatter"
+    frontmatter, body = fm_match.group(1), fm_match.group(2)
+
+    assert re.search(r"^name:\s*codex-delegate\s*$", frontmatter, flags=re.MULTILINE)
+    assert "disable-model-invocation: true" not in frontmatter
+    assert "description:" in frontmatter
+    assert "codex" in frontmatter.lower()
+    assert re.search(r"[\u4e00-\u9fff]", frontmatter), (
+        "SKILL.md description must include Chinese trigger phrases alongside English"
+    )
+
+    # Cross-references and glossary alignment
+    assert "./scripts/codex_run.py" in body
+    assert "../codex-roundtable/SKILL.md" in body
+    for term in ("Conversation", "Codex Thread", "Resolution Brief"):
+        assert term in body, f"SKILL.md must use canonical glossary term {term!r}"
+    for banned in ("Codex session", "MCP session", "chat window", "host session"):
+        assert banned.lower() not in body.lower(), f"Avoid non-canonical glossary synonym {banned!r}"
+
+    # All 8 subcommands documented
+    for subcmd in ("status", "start", "reply", "fork", "review", "adversarial-review", "cancel", "cleanup"):
+        assert subcmd in body, f"SKILL.md must document `{subcmd}` subcommand"
+
+    # Language rule, dynamic model/effort selection, async execution, and worktree diff-audit workflow
+    assert "language" in body.lower()
+    for effort_tier in ("medium", "high", "xhigh"):
+        assert effort_tier in body
+    assert "--model" in body and "--reasoning-effort" in body
+    assert "WaitMsBeforeAsync" in body and "NotificationTimeoutSeconds" in body
+    assert "--write" in body and "--in-place" in body
+    assert "diff" in body and "worktree" in body.lower()
+    assert "--spec" in body and "--fresh" in body
+    assert "last_message.md" in body
+
+    non_empty_lines = [ln for ln in raw.splitlines() if ln.strip()]
+    assert len(non_empty_lines) <= 135, (
+        f"SKILL.md should stay concise and scannable (got {len(non_empty_lines)} non-empty lines)"
+    )
+
+
+
+
+
 
 
 
