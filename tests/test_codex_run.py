@@ -1,0 +1,836 @@
+from __future__ import annotations
+
+import json
+import os
+import stat
+import subprocess
+import sys
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SCRIPT_PATH = REPO_ROOT / "skills" / "codex-delegate" / "scripts" / "codex_run.py"
+
+
+def write_executable(path: Path, content: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    return path
+
+
+def make_version_shim(path: Path, version_label: str) -> Path:
+    return write_executable(
+        path,
+        f"#!{sys.executable}\nimport sys\nif '--version' in sys.argv:\n    print({version_label!r})\n    sys.exit(0)\nsys.exit(0)\n",
+    )
+
+
+def run_cli(args: list[str], *, env: dict[str, str], input_text: str | None = None) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, str(SCRIPT_PATH), *args],
+        env=env,
+        input=input_text,
+        text=True,
+        capture_output=True,
+        timeout=15,
+    )
+
+
+def test_script_is_executable_and_free_of_hardcoded_personal_paths() -> None:
+    assert SCRIPT_PATH.is_file(), f"Expected runner script at {SCRIPT_PATH}"
+    assert os.access(SCRIPT_PATH, os.X_OK), "codex_run.py must be executable (chmod +x)"
+    lines = SCRIPT_PATH.read_text(encoding="utf-8").splitlines()
+    assert lines and lines[0] == "#!/usr/bin/env python3"
+    full_source = "\n".join(lines)
+    assert "/home/" not in full_source, "codex_run.py must not contain hardcoded /home/ paths"
+    assert "/Users/" not in full_source, "codex_run.py must not contain hardcoded /Users/ paths"
+
+
+def test_status_resolves_launcher_priority_chain(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    cache_dir = tmp_path / "cache"
+    sys_bin = tmp_path / "sys_bin"
+    sys_bin.mkdir()
+    base_env = {
+        "HOME": str(home),
+        "PATH": str(sys_bin),
+        "CODEX_DELEGATE_CACHE_DIR": str(cache_dir),
+    }
+
+    # 1. Nothing installed anywhere -> non-zero exit and ok=False
+    res_missing = run_cli(["status"], env=base_env)
+    assert res_missing.returncode != 0
+    data_missing = json.loads(res_missing.stdout)
+    assert data_missing["ok"] is False
+    assert data_missing["resolution_source"] == "missing"
+
+    # 2. Only system PATH has codex -> resolves system_path
+    sys_codex = make_version_shim(sys_bin / "codex", "codex-cli 0.100.0-sys")
+    res_sys = run_cli(["status"], env=base_env)
+    assert res_sys.returncode == 0, res_sys.stderr
+    data_sys = json.loads(res_sys.stdout)
+    assert data_sys["ok"] is True
+    assert data_sys["resolution_source"] == "system_path"
+    assert data_sys["launcher_path"] == str(sys_codex)
+    assert data_sys["version"] == "codex-cli 0.100.0-sys"
+
+    # 3. Multiple NVM versions installed -> picks newest @openai/codex semver over system PATH
+    nvm_old = home / ".nvm" / "versions" / "node" / "v20.11.0"
+    make_version_shim(nvm_old / "bin" / "codex", "codex-cli 0.150.0-nvm-old")
+    old_pkg = nvm_old / "lib" / "node_modules" / "@openai" / "codex" / "package.json"
+    old_pkg.parent.mkdir(parents=True, exist_ok=True)
+    old_pkg.write_text(json.dumps({"name": "@openai/codex", "version": "0.150.0"}), encoding="utf-8")
+
+    nvm_new = home / ".nvm" / "versions" / "node" / "v22.2.0"
+    nvm_new_bin = make_version_shim(nvm_new / "bin" / "codex", "codex-cli 0.172.0-nvm-new")
+    new_pkg = nvm_new / "lib" / "node_modules" / "@openai" / "codex" / "package.json"
+    new_pkg.parent.mkdir(parents=True, exist_ok=True)
+    new_pkg.write_text(json.dumps({"name": "@openai/codex", "version": "0.172.0"}), encoding="utf-8")
+
+    res_nvm = run_cli(["status"], env=base_env)
+    assert res_nvm.returncode == 0, res_nvm.stderr
+    data_nvm = json.loads(res_nvm.stdout)
+    assert data_nvm["ok"] is True
+    assert data_nvm["resolution_source"] == "nvm"
+    assert data_nvm["launcher_path"] == str(nvm_new_bin)
+    assert data_nvm["version"] == "codex-cli 0.172.0-nvm-new"
+
+    # 4. ~/.local/bin/codex exists -> takes priority over NVM and delegates cleanly via PATH
+    local_launcher = make_version_shim(home / ".local" / "bin" / "codex", "codex-cli 0.172.0-local")
+    res_local = run_cli(["status"], env=base_env)
+    assert res_local.returncode == 0, res_local.stderr
+    data_local = json.loads(res_local.stdout)
+    assert data_local["ok"] is True
+    assert data_local["resolution_source"] == "local_launcher"
+    assert data_local["launcher_path"] == str(local_launcher)
+    assert data_local["version"] == "codex-cli 0.172.0-local"
+
+    # 5. Explicit CODEX_BIN override -> highest priority over ~/.local/bin/codex
+    override_bin = make_version_shim(tmp_path / "custom" / "my-codex", "codex-cli 0.999.0-override")
+    override_env = {**base_env, "CODEX_BIN": str(override_bin)}
+    res_override = run_cli(["status"], env=override_env)
+    assert res_override.returncode == 0, res_override.stderr
+    data_override = json.loads(res_override.stdout)
+    assert data_override["ok"] is True
+    assert data_override["resolution_source"] == "CODEX_BIN"
+    assert data_override["launcher_path"] == str(override_bin)
+    assert data_override["version"] == "codex-cli 0.999.0-override"
+
+
+def test_status_reports_proxy_wrapper_underlying_binary_and_config_defaults(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    sys_bin = tmp_path / "sys_bin"
+    sys_bin.mkdir()
+
+    # Underlying NVM codex binary
+    nvm_bin = make_version_shim(
+        home / ".nvm" / "versions" / "node" / "v22.4.0" / "bin" / "codex",
+        "codex-cli 0.172.0",
+    )
+
+    # Scoped proxy env file + ~/.local/bin/codex wrapper that delegates to underlying codex on PATH
+    proxy_env_file = home / ".config" / "codex" / "clash-proxy.env"
+    proxy_env_file.parent.mkdir(parents=True, exist_ok=True)
+    proxy_env_file.write_text("export HTTPS_PROXY=http://127.0.0.1:7890\n", encoding="utf-8")
+
+    local_wrapper = write_executable(
+        home / ".local" / "bin" / "codex",
+        f"#!{sys.executable}\n"
+        "import os, subprocess, sys\n"
+        "# Proxy wrapper forwarding to next codex in PATH\n"
+        "self_stat = os.stat(sys.argv[0])\n"
+        "for entry in os.environ.get('PATH', '').split(os.pathsep):\n"
+        "    cand = os.path.join(entry, 'codex')\n"
+        "    if os.path.isfile(cand) and os.access(cand, os.X_OK):\n"
+        "        if not os.path.samestat(os.stat(cand), self_stat):\n"
+        "            sys.exit(subprocess.call([cand, *sys.argv[1:]]))\n"
+        "sys.exit(127)\n",
+    )
+
+    # Top-level config.toml defaults + nested table that should NOT overwrite top-level defaults
+    codex_cfg = home / ".codex" / "config.toml"
+    codex_cfg.parent.mkdir(parents=True, exist_ok=True)
+    codex_cfg.write_text(
+        '# User Codex defaults\n'
+        'model = "gpt-5.4"\n'
+        'sandbox_mode = "danger-full-access" # inline comment\n'
+        "model_reasoning_effort = 'xhigh'\n"
+        'approval_policy = "never"\n'
+        "\n"
+        '[projects."/some/project"]\n'
+        'model = "gpt-4.1-mini"\n'
+        'sandbox_mode = "read-only"\n',
+        encoding="utf-8",
+    )
+
+    explicit_cache = tmp_path / "cli_cache_override"
+    env = {
+        "HOME": str(home),
+        "PATH": str(sys_bin),
+        "XDG_CACHE_HOME": str(tmp_path / "xdg_cache"),
+    }
+
+    res = run_cli(["status", "--cache-dir", str(explicit_cache)], env=env)
+    assert res.returncode == 0, res.stderr
+    data = json.loads(res.stdout)
+
+    assert data["ok"] is True
+    assert data["resolution_source"] == "local_launcher"
+    assert data["launcher_path"] == str(local_wrapper)
+    assert data["resolved_binary"] == str(nvm_bin)
+    assert data["version"] == "codex-cli 0.172.0"
+    assert data["cache_dir"] == str(explicit_cache)
+
+    proxy = data["proxy_launcher"]
+    assert proxy["detected"] is True
+    assert proxy["local_launcher_exists"] is True
+    assert proxy["proxy_env_exists"] is True
+    assert proxy["proxy_env_path"] == str(proxy_env_file)
+
+    cfg = data["config"]
+    assert cfg["exists"] is True
+    assert cfg["config_path"] == str(codex_cfg)
+    assert cfg["model"] == "gpt-5.4"
+    assert cfg["sandbox_mode"] == "danger-full-access"
+    assert cfg["model_reasoning_effort"] == "xhigh"
+    assert cfg["reasoning_effort"] == "xhigh"
+    assert cfg["approval_policy"] == "never"
+
+
+def make_fake_codex(bin_path: Path) -> Path:
+    """Create a realistic fake codex CLI shim controlled via FAKE_CODEX_* env vars."""
+    script = f"""#!{sys.executable}
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+argv = sys.argv[1:]
+if "--version" in argv:
+    print("codex-cli 0.172.0-fake")
+    sys.exit(0)
+
+capture_path = os.environ.get("FAKE_CODEX_CAPTURE")
+stdin_data = sys.stdin.read() if not sys.stdin.isatty() else ""
+
+out_file = None
+for idx, arg in enumerate(argv):
+    if arg in ("-o", "--output-last-message") and idx + 1 < len(argv):
+        out_file = argv[idx + 1]
+        break
+
+if capture_path:
+    Path(capture_path).write_text(
+        json.dumps(
+            {{
+                "argv": argv,
+                "cwd": os.getcwd(),
+                "stdin": stdin_data,
+                "out_file": out_file,
+            }},
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+grandchild_pid_file = os.environ.get("FAKE_CODEX_SPAWN_SLEEP_PID_FILE")
+if grandchild_pid_file:
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    Path(grandchild_pid_file).write_text(str(child.pid), encoding="utf-8")
+
+sleep_sec = float(os.environ.get("FAKE_CODEX_SLEEP_SECONDS", "0"))
+if sleep_sec > 0:
+    time.sleep(sleep_sec)
+
+stderr_msg = os.environ.get("FAKE_CODEX_STDERR", "\\x1b[36mReading repository files...\\x1b[0m\\n")
+if stderr_msg:
+    sys.stderr.write(stderr_msg)
+    sys.stderr.flush()
+
+exit_code = int(os.environ.get("FAKE_CODEX_EXIT_CODE", "0"))
+thread_id = os.environ.get("FAKE_CODEX_THREAD_ID", "0195f3a0-1111-7222-8333-444455556666")
+reply_body = os.environ.get("FAKE_CODEX_RESPONSE", "Verified module seam cleanly.")
+body_file = os.environ.get("FAKE_CODEX_RESPONSE_FILE")
+if body_file:
+    reply_body = Path(body_file).read_text(encoding="utf-8")
+
+if exit_code != 0:
+    err_text = os.environ.get("FAKE_CODEX_ERROR_EVENT", "Simulated upstream failure")
+    print(json.dumps({{"type": "thread.started", "thread_id": thread_id}}), flush=True)
+    print(json.dumps({{"type": "turn.failed", "error": {{"message": err_text}}}}), flush=True)
+    sys.exit(exit_code)
+
+if out_file and os.environ.get("FAKE_CODEX_SKIP_OUT_FILE") != "1":
+    Path(out_file).write_text(reply_body, encoding="utf-8")
+
+print(json.dumps({{"type": "thread.started", "thread_id": thread_id}}), flush=True)
+print(
+    json.dumps(
+        {{
+            "type": "item.completed",
+            "item": {{"id": "item_1", "type": "agent_message", "text": reply_body}},
+        }}
+    ),
+    flush=True,
+)
+print(
+    json.dumps(
+        {{
+            "type": "turn.completed",
+            "usage": {{"input_tokens": 1240, "cached_input_tokens": 800, "output_tokens": 95}},
+        }}
+    ),
+    flush=True,
+)
+sys.exit(0)
+"""
+    return write_executable(bin_path, script)
+
+
+def test_start_enforces_readonly_persists_cache_artifacts_and_inlines_small_output(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    # Even when user config defaults to danger-full-access, start MUST enforce read-only
+    codex_cfg = home / ".codex" / "config.toml"
+    codex_cfg.parent.mkdir(parents=True)
+    codex_cfg.write_text('sandbox_mode = "danger-full-access"\n', encoding="utf-8")
+
+    fake_codex = make_fake_codex(home / ".local" / "bin" / "codex")
+    cache_dir = tmp_path / "ext_cache"
+    capture_file = tmp_path / "capture.json"
+
+    repo_dir = tmp_path / "sample_repo"
+    repo_dir.mkdir()
+    subprocess.run(["git", "init"], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo_dir, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=repo_dir, check=True)
+    subprocess.run(["git", "commit", "--allow-empty", "-m", "init"], cwd=repo_dir, check=True, capture_output=True)
+
+    tricky_prompt = 'Audit `foo("bar")`\nCheck $HOME & math: \\sum_{i=1}^n x_i = \'ok\'\n'
+    expected_reply = "## Findings\nNo regressions found in `sample_repo`."
+
+    env = {
+        "HOME": str(home),
+        "PATH": str(fake_codex.parent),
+        "CODEX_DELEGATE_CACHE_DIR": str(cache_dir),
+        "FAKE_CODEX_CAPTURE": str(capture_file),
+        "FAKE_CODEX_RESPONSE": expected_reply,
+    }
+
+    res = run_cli(["start", "--cwd", str(repo_dir)], env=env, input_text=tricky_prompt)
+    assert res.returncode == 0, res.stderr
+
+    captured = json.loads(capture_file.read_text(encoding="utf-8"))
+    argv = captured["argv"]
+    assert argv[0] == "exec"
+    assert "--json" in argv
+    assert "-s" in argv
+    s_idx = argv.index("-s")
+    assert argv[s_idx + 1] == "read-only"
+    assert argv[-1] == "-"
+    assert captured["stdin"] == tricky_prompt
+    assert Path(captured["cwd"]).resolve() == repo_dir.resolve()
+
+    # Check isolated external cache artifacts
+    runs_dir = cache_dir / "runs"
+    run_dirs = list(runs_dir.iterdir())
+    assert len(run_dirs) == 1
+    run_dir = run_dirs[0]
+
+    assert (run_dir / "prompt.txt").read_text(encoding="utf-8") == tricky_prompt
+    assert (run_dir / "last_message.md").read_text(encoding="utf-8") == expected_reply
+    events_lines = (run_dir / "events.jsonl").read_text(encoding="utf-8").strip().splitlines()
+    assert len(events_lines) == 3
+    stderr_log = (run_dir / "stderr.log").read_text(encoding="utf-8")
+    assert "Reading repository files..." in stderr_log
+    assert "\x1b[" not in stderr_log
+
+    meta = json.loads((run_dir / "meta.json").read_text(encoding="utf-8"))
+    assert meta["run_id"] == run_dir.name
+    assert meta["subcommand"] == "start"
+    assert meta["status"] == "succeeded"
+    assert meta["sandbox_mode"] == "read-only"
+    assert meta["thread_id"] == "0195f3a0-1111-7222-8333-444455556666"
+    assert meta["exit_code"] == 0
+    assert meta["token_usage"] == {
+        "input_tokens": 1240,
+        "cached_input_tokens": 800,
+        "output_tokens": 95,
+    }
+    assert meta["paths"]["last_message"] == str(run_dir / "last_message.md")
+    assert meta["paths"]["events"] == str(run_dir / "events.jsonl")
+    assert meta["paths"]["prompt"] == str(run_dir / "prompt.txt")
+    assert meta["paths"]["stderr"] == str(run_dir / "stderr.log")
+
+    # Check stdout envelope
+    lines = res.stdout.splitlines()
+    header = lines[0]
+    assert header.startswith("[codex-delegate | ")
+    assert f"run_id={run_dir.name}" in header
+    assert "thread_id=0195f3a0-1111-7222-8333-444455556666" in header
+    assert "status=succeeded" in header
+    assert "tokens(in=1240, cached=800, out=95)" in header
+    assert f"output={run_dir / 'last_message.md'}" in header
+    assert expected_reply in res.stdout
+
+    # Repository Git status remains completely clean
+    git_status = subprocess.run(
+        ["git", "status", "--porcelain"],
+        cwd=repo_dir,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert git_status.stdout == ""
+
+
+def test_reply_and_fork_enforce_readonly_config_and_track_thread_lineage(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    codex_cfg = home / ".codex" / "config.toml"
+    codex_cfg.parent.mkdir(parents=True)
+    codex_cfg.write_text('sandbox_mode = "workspace-write"\n', encoding="utf-8")
+
+    fake_codex = make_fake_codex(home / ".local" / "bin" / "codex")
+    cache_dir = tmp_path / "cache"
+    capture_file = tmp_path / "capture.json"
+
+    base_tid = "0195f3a0-aaaa-7bbb-8ccc-ddddeeeeffff"
+    forked_tid = "0195f3a0-9999-7888-8777-666655554444"
+
+    # 1. reply <thread_id> with --prompt-file
+    prompt_file = tmp_path / "followup.md"
+    prompt_file.write_text("Verify edge case on empty input.", encoding="utf-8")
+
+    env_reply = {
+        "HOME": str(home),
+        "PATH": str(fake_codex.parent),
+        "CODEX_DELEGATE_CACHE_DIR": str(cache_dir),
+        "FAKE_CODEX_CAPTURE": str(capture_file),
+        "FAKE_CODEX_THREAD_ID": base_tid,
+        "FAKE_CODEX_RESPONSE": "Edge case confirmed safe.",
+    }
+    res_reply = run_cli(["reply", base_tid, "--prompt-file", str(prompt_file)], env=env_reply)
+    assert res_reply.returncode == 0, res_reply.stderr
+
+    cap_reply = json.loads(capture_file.read_text(encoding="utf-8"))
+    argv_reply = cap_reply["argv"]
+    assert "resume" in argv_reply
+    assert "-s" not in argv_reply  # codex exec resume takes -c sandbox_mode="read-only", not -s
+    assert 'sandbox_mode="read-only"' in argv_reply
+    cfg_idx = argv_reply.index('sandbox_mode="read-only"')
+    assert argv_reply[cfg_idx - 1] == "-c"
+    assert argv_reply[-2:] == [base_tid, "-"]
+    assert cap_reply["stdin"] == "Verify edge case on empty input."
+
+    # Also support `reply last` -> `--last`
+    res_last = run_cli(["reply", "last", "--prompt", "Continue latest"], env=env_reply)
+    assert res_last.returncode == 0, res_last.stderr
+    cap_last = json.loads(capture_file.read_text(encoding="utf-8"))
+    assert cap_last["argv"][-2:] == ["--last", "-"]
+
+    # 2. fork <thread_id> emits new forked thread_id while recording parent_thread_id
+    env_fork = {
+        **env_reply,
+        "FAKE_CODEX_THREAD_ID": forked_tid,
+        "FAKE_CODEX_RESPONSE": "Forked exploration complete.",
+    }
+    res_fork = run_cli(["fork", base_tid], env=env_fork, input_text="Explore alternative design B")
+    assert res_fork.returncode == 0, res_fork.stderr
+
+    cap_fork = json.loads(capture_file.read_text(encoding="utf-8"))
+    argv_fork = cap_fork["argv"]
+    assert "fork" in argv_fork
+    assert 'sandbox_mode="read-only"' in argv_fork
+    f_cfg_idx = argv_fork.index('sandbox_mode="read-only"')
+    assert argv_fork[f_cfg_idx - 1] == "-c"
+    assert argv_fork[-2:] == [base_tid, "-"]
+    assert cap_fork["stdin"] == "Explore alternative design B"
+    assert f"thread_id={forked_tid}" in res_fork.stdout.splitlines()[0]
+
+    fork_runs = sorted((cache_dir / "runs").glob("*-fork-*"))
+    assert len(fork_runs) == 1
+    fork_meta = json.loads((fork_runs[0] / "meta.json").read_text(encoding="utf-8"))
+    assert fork_meta["subcommand"] == "fork"
+    assert fork_meta["parent_thread_id"] == base_tid
+    assert fork_meta["thread_id"] == forked_tid
+    assert fork_meta["sandbox_mode"] == "read-only"
+
+
+def test_common_options_forwarding_and_sandbox_override_rejection(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    fake_codex = make_fake_codex(home / ".local" / "bin" / "codex")
+    cache_dir = tmp_path / "cache"
+    capture_file = tmp_path / "capture.json"
+
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    extra_dir_1 = tmp_path / "extra1"
+    extra_dir_1.mkdir()
+    extra_dir_2 = tmp_path / "extra2"
+    extra_dir_2.mkdir()
+    img_1 = tmp_path / "diag1.png"
+    img_1.write_bytes(b"\x89PNG\r\n\x1a\n")
+    img_2 = tmp_path / "diag2.png"
+    img_2.write_bytes(b"\x89PNG\r\n\x1a\n")
+
+    env = {
+        "HOME": str(home),
+        "PATH": str(fake_codex.parent),
+        "CODEX_DELEGATE_CACHE_DIR": str(cache_dir),
+        "FAKE_CODEX_CAPTURE": str(capture_file),
+    }
+
+    res = run_cli(
+        [
+            "reply",
+            "0195f3a0-aaaa-7bbb-8ccc-ddddeeeeffff",
+            "--cwd",
+            str(work_dir),
+            "--add-dir",
+            str(extra_dir_1),
+            "--add-dir",
+            str(extra_dir_2),
+            "--model",
+            "gpt-5.4",
+            "--reasoning-effort",
+            "xhigh",
+            "--image",
+            str(img_1),
+            "--image",
+            str(img_2),
+            "--skip-git-repo-check",
+            "-c",
+            "shell_environment_policy.inherit=all",
+            "-c",
+            "features.fast_search=true",
+            "--prompt",
+            "Inspect diagrams and extra dirs",
+        ],
+        env=env,
+    )
+    assert res.returncode == 0, res.stderr
+
+    argv = json.loads(capture_file.read_text(encoding="utf-8"))["argv"]
+    resume_idx = argv.index("resume")
+    # -C and --add-dir belong on top-level `codex exec` BEFORE `resume` so clap accepts them
+    pre_sub = argv[:resume_sub_idx] if (resume_sub_idx := resume_idx) else []
+    assert "-C" in pre_sub and str(work_dir) in pre_sub
+    assert pre_sub.count("--add-dir") == 2
+    assert str(extra_dir_1) in pre_sub and str(extra_dir_2) in pre_sub
+
+    post_sub = argv[resume_idx + 1 :]
+    assert "-m" in post_sub and post_sub[post_sub.index("-m") + 1] == "gpt-5.4"
+    assert 'model_reasoning_effort="xhigh"' in post_sub
+    assert post_sub.count("-i") == 2
+    assert str(img_1) in post_sub and str(img_2) in post_sub
+    assert "--skip-git-repo-check" in post_sub
+    assert "shell_environment_policy.inherit=all" in post_sub
+    assert "features.fast_search=true" in post_sub
+    assert 'sandbox_mode="read-only"' in post_sub
+
+    # Attempting to subvert read-only sandboxing via -c sandbox_mode=... must fail fast
+    bypass = run_cli(
+        [
+            "start",
+            "-c",
+            'sandbox_mode="danger-full-access"',
+            "--prompt",
+            "Attempt bypass",
+        ],
+        env=env,
+    )
+    assert bypass.returncode != 0
+    assert "sandbox_mode" in bypass.stderr
+
+
+def test_large_response_returns_structured_head_tail_preview_and_preserves_full_file(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    fake_codex = make_fake_codex(home / ".local" / "bin" / "codex")
+    cache_dir = tmp_path / "cache"
+
+    # Build a ~22 KB response with multi-byte UTF-8 characters so byte slicing hits 3-byte codepoints
+    large_body = (
+        "HEAD_ANCHOR_START: Architectural audit summary\n"
+        + ("模块边界与流式缓存验证 — UTF-8 multi-byte boundary safety check line.\n" * 260)
+        + "MIDDLE_ONLY_MARKER_SHOULD_BE_OMITTED\n"
+        + ("继续验证尾部截断完整性 — ensuring tail slice starts on clean codepoint.\n" * 260)
+        + "TAIL_ANCHOR_FINISH: End of audit report."
+    )
+    large_body_bytes = len(large_body.encode("utf-8"))
+    assert large_body_bytes > 20000
+
+    large_file = tmp_path / "large_reply.md"
+    large_file.write_text(large_body, encoding="utf-8")
+
+    env = {
+        "HOME": str(home),
+        "PATH": str(fake_codex.parent),
+        "CODEX_DELEGATE_CACHE_DIR": str(cache_dir),
+        "FAKE_CODEX_RESPONSE_FILE": str(large_file),
+    }
+
+    res = run_cli(["start", "--prompt", "Run repository-wide audit"], env=env)
+    assert res.returncode == 0, res.stderr
+
+    run_dirs = list((cache_dir / "runs").iterdir())
+    assert len(run_dirs) == 1
+    run_dir = run_dirs[0]
+    last_msg_path = run_dir / "last_message.md"
+
+    # Full output is preserved untouched on disk
+    assert last_msg_path.read_text(encoding="utf-8") == large_body
+
+    meta = json.loads((run_dir / "meta.json").read_text(encoding="utf-8"))
+    assert meta["output_bytes"] == large_body_bytes
+    assert meta["truncated"] is True
+
+    # Stdout contains metadata header + head/tail preview, omits middle, and has zero broken UTF-8
+    assert res.stdout.splitlines()[0].startswith("[codex-delegate | ")
+    assert str(last_msg_path) in res.stdout
+    assert "HEAD_ANCHOR_START" in res.stdout
+    assert "TAIL_ANCHOR_FINISH" in res.stdout
+    assert "MIDDLE_ONLY_MARKER_SHOULD_BE_OMITTED" not in res.stdout
+    assert "\ufffd" not in res.stdout
+    assert len(res.stdout.encode("utf-8")) < 9500
+
+    # Also verify a response just under 8192 bytes stays inline (truncated=False),
+    # while --max-inline-bytes override triggers preview at custom budget.
+    near_limit_body = "NEAR_LIMIT_START\n" + ("x" * 7900) + "\nNEAR_LIMIT_END"
+    near_file = tmp_path / "near_reply.md"
+    near_file.write_text(near_limit_body, encoding="utf-8")
+    env_near = {**env, "FAKE_CODEX_RESPONSE_FILE": str(near_file)}
+
+    res_inline = run_cli(["start", "--prompt", "Near limit inline check"], env=env_near)
+    assert res_inline.returncode == 0, res_inline.stderr
+    assert near_limit_body in res_inline.stdout
+
+    res_custom_cap = run_cli(
+        ["start", "--max-inline-bytes", "600", "--prompt", "Custom inline cap check"],
+        env=env_near,
+    )
+    assert res_custom_cap.returncode == 0, res_custom_cap.stderr
+    assert "NEAR_LIMIT_START" in res_custom_cap.stdout
+    assert "NEAR_LIMIT_END" in res_custom_cap.stdout
+    assert len(res_custom_cap.stdout.encode("utf-8")) < 1600
+
+
+def pid_is_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    # Guard against zombie processes in fast local checks
+    stat_file = Path(f"/proc/{pid}/stat")
+    if stat_file.is_file():
+        try:
+            fields = stat_file.read_text(encoding="utf-8").split()
+            if len(fields) >= 3 and fields[2] == "Z":
+                return False
+        except OSError:
+            pass
+    return True
+
+
+def test_timeout_kills_process_group_and_default_timeout_is_unbounded(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    fake_codex = make_fake_codex(home / ".local" / "bin" / "codex")
+    cache_dir = tmp_path / "cache"
+
+    base_env = {
+        "HOME": str(home),
+        "PATH": str(fake_codex.parent),
+        "CODEX_DELEGATE_CACHE_DIR": str(cache_dir),
+    }
+
+    # Invalid non-positive --timeout values are rejected immediately
+    bad_timeout = run_cli(["start", "--timeout", "0", "--prompt", "Invalid timeout"], env=base_env)
+    assert bad_timeout.returncode == 2
+
+    # Default run has timeout_seconds = None (unbounded)
+    res_ok = run_cli(["start", "--prompt", "Default unbounded check"], env=base_env)
+    assert res_ok.returncode == 0
+    ok_runs = list((cache_dir / "runs").iterdir())
+    assert len(ok_runs) == 1
+    ok_meta = json.loads((ok_runs[0] / "meta.json").read_text(encoding="utf-8"))
+    assert ok_meta["timeout_seconds"] is None
+    assert ok_meta["timed_out"] is False
+
+    # Explicit --timeout terminates both fake codex and its grandchild process
+    grandchild_pid_file = tmp_path / "grandchild.pid"
+    slow_cache = tmp_path / "slow_cache"
+    slow_env = {
+        **base_env,
+        "CODEX_DELEGATE_CACHE_DIR": str(slow_cache),
+        "FAKE_CODEX_SPAWN_SLEEP_PID_FILE": str(grandchild_pid_file),
+        "FAKE_CODEX_SLEEP_SECONDS": "30",
+    }
+    res_to = run_cli(["start", "--timeout", "0.5", "--prompt", "Will time out"], env=slow_env)
+    assert res_to.returncode != 0
+    assert "status=timed_out" in res_to.stdout
+
+    assert grandchild_pid_file.is_file(), "Fake codex should have spawned grandchild before timeout"
+    grandchild_pid = int(grandchild_pid_file.read_text(encoding="utf-8").strip())
+    assert not pid_is_alive(grandchild_pid), "Grandchild process should be killed with the process group"
+
+    to_runs = list((slow_cache / "runs").iterdir())
+    assert len(to_runs) == 1
+    to_dir = to_runs[0]
+    for expected_name in ("prompt.txt", "last_message.md", "events.jsonl", "stderr.log", "meta.json"):
+        assert (to_dir / expected_name).is_file()
+    to_meta = json.loads((to_dir / "meta.json").read_text(encoding="utf-8"))
+    assert to_meta["status"] == "timed_out"
+    assert to_meta["timed_out"] is True
+    assert to_meta["timeout_seconds"] == 0.5
+
+
+def test_nonzero_codex_exit_surfaces_error_and_persists_all_cache_files(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    fake_codex = make_fake_codex(home / ".local" / "bin" / "codex")
+    cache_dir = tmp_path / "cache"
+
+    env = {
+        "HOME": str(home),
+        "PATH": str(fake_codex.parent),
+        "CODEX_DELEGATE_CACHE_DIR": str(cache_dir),
+        "FAKE_CODEX_EXIT_CODE": "3",
+        "FAKE_CODEX_ERROR_EVENT": "Model quota temporarily exhausted",
+        "FAKE_CODEX_STDERR": "Upstream 429 error detail\n",
+    }
+    res = run_cli(["start", "--prompt", "Trigger failure"], env=env)
+    assert res.returncode == 3
+    assert "status=failed" in res.stdout
+    combined = res.stdout + "\n" + res.stderr
+    assert "Model quota temporarily exhausted" in combined
+
+    run_dir = next((cache_dir / "runs").iterdir())
+    for expected_name in ("prompt.txt", "last_message.md", "events.jsonl", "stderr.log", "meta.json"):
+        assert (run_dir / expected_name).is_file()
+
+    meta = json.loads((run_dir / "meta.json").read_text(encoding="utf-8"))
+    assert meta["status"] == "failed"
+    assert meta["exit_code"] == 3
+    assert "Model quota temporarily exhausted" in meta["errors"]
+
+
+def seed_cached_run(
+    runs_dir: Path,
+    run_id: str,
+    *,
+    mtime: float,
+    status: str = "succeeded",
+    pid: int | None = None,
+) -> Path:
+    d = runs_dir / run_id
+    d.mkdir(parents=True, exist_ok=True)
+    meta_file = d / "meta.json"
+    meta_file.write_text(
+        json.dumps({"run_id": run_id, "status": status, "pid": pid}),
+        encoding="utf-8",
+    )
+    (d / "last_message.md").write_text("cached", encoding="utf-8")
+    os.utime(meta_file, (mtime, mtime))
+    os.utime(d, (mtime, mtime))
+    return d
+
+
+def test_automatic_cache_pruning_removes_expired_and_excess_runs_safely(tmp_path: Path) -> None:
+    import time
+
+    home = tmp_path / "home"
+    home.mkdir()
+    fake_codex = make_fake_codex(home / ".local" / "bin" / "codex")
+    cache_dir = tmp_path / "cache"
+    runs_dir = cache_dir / "runs"
+    now = time.time()
+
+    # 1. Expired run (> 14 days old) should be pruned by age under default settings
+    expired_dir = seed_cached_run(runs_dir, "20260101T000000Z-start-expired1", mtime=now - 20 * 86400)
+    # 2. Active concurrent run (status="running" with live PID) must NEVER be pruned even if older
+    active_dir = seed_cached_run(
+        runs_dir,
+        "20260102T000000Z-start-liverun1",
+        mtime=now - 25 * 86400,
+        status="running",
+        pid=os.getpid(),
+    )
+    # 3. Seed 102 recent completed runs (within last 2 days) so default count cap (100) also triggers
+    seeded_recent: list[Path] = []
+    for idx in range(102):
+        rdir = seed_cached_run(
+            runs_dir,
+            f"20261129T000000Z-start-{idx:08d}",
+            mtime=now - 3600 + idx,
+        )
+        seeded_recent.append(rdir)
+
+    env = {
+        "HOME": str(home),
+        "PATH": str(fake_codex.parent),
+        "CODEX_DELEGATE_CACHE_DIR": str(cache_dir),
+    }
+
+    res = run_cli(["start", "--prompt", "Trigger automatic cache pruning"], env=env)
+    assert res.returncode == 0, res.stderr
+
+    remaining_names = {p.name for p in runs_dir.iterdir()}
+    # Expired run was pruned
+    assert expired_dir.name not in remaining_names
+    # Live concurrent run was preserved
+    assert active_dir.name in remaining_names
+    # Oldest excess recent runs were pruned while newest recent runs + new run remain within 100 cap
+    assert len(remaining_names) <= 100
+    assert seeded_recent[0].name not in remaining_names
+    assert seeded_recent[-1].name in remaining_names
+
+
+def test_default_xdg_cache_resolution_and_jsonl_message_fallback(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    fake_codex = make_fake_codex(home / ".local" / "bin" / "codex")
+
+    # 1. Default ~/.cache/codex-delegate when neither --cache-dir, CODEX_DELEGATE_CACHE_DIR, nor XDG_CACHE_HOME is set
+    # Also test fallback to events.jsonl agent_message when -o file is not written by codex
+    env_default = {
+        "HOME": str(home),
+        "PATH": f"{fake_codex.parent}:{Path(sys.executable).parent}",
+        "FAKE_CODEX_SKIP_OUT_FILE": "1",
+        "FAKE_CODEX_RESPONSE": "Recovered from events.jsonl stream.",
+    }
+    res = subprocess.run(
+        [str(SCRIPT_PATH), "start", "-"],
+        env=env_default,
+        input="Check default cache path via shebang",
+        text=True,
+        capture_output=True,
+        timeout=15,
+    )
+    assert res.returncode == 0, res.stderr
+    assert "Recovered from events.jsonl stream." in res.stdout
+    default_runs = list((home / ".cache" / "codex-delegate" / "runs").iterdir())
+    assert len(default_runs) == 1
+    assert (default_runs[0] / "last_message.md").read_text(encoding="utf-8") == "Recovered from events.jsonl stream."
+
+    # 2. XDG_CACHE_HOME fallback -> $XDG_CACHE_HOME/codex-delegate
+    xdg_dir = tmp_path / "custom_xdg"
+    env_xdg = {**env_default, "XDG_CACHE_HOME": str(xdg_dir)}
+    res_xdg = run_cli(["start", "--prompt", "Check XDG cache fallback"], env=env_xdg)
+    assert res_xdg.returncode == 0, res_xdg.stderr
+    assert len(list((xdg_dir / "codex-delegate" / "runs").iterdir())) == 1
+
+
+
+
+
+
+
