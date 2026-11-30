@@ -416,6 +416,48 @@ def is_pid_alive(pid: int) -> bool:
     return True
 
 
+def get_process_start_id(pid: int) -> Optional[str]:
+    if pid <= 0:
+        return None
+    stat_file = Path(f"/proc/{pid}/stat")
+    if stat_file.is_file():
+        try:
+            stat_text = stat_file.read_text(encoding="utf-8")
+            rparen = stat_text.rfind(")")
+            if rparen != -1:
+                rest = stat_text[rparen + 1 :].split()
+                if len(rest) >= 20:
+                    return f"proc_starttime:{rest[19]}"
+        except OSError:
+            pass
+    try:
+        res = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "lstart="],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=2,
+        )
+        val = res.stdout.strip()
+        if res.returncode == 0 and val:
+            return f"ps_lstart:{val}"
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def matches_process_identity(pid: Optional[int], expected_start_id: Optional[str]) -> bool:
+    if not isinstance(pid, int) or pid <= 0 or not is_pid_alive(pid):
+        return False
+    if not expected_start_id:
+        return True
+    actual = get_process_start_id(pid)
+    return actual is not None and actual == expected_start_id
+
+
 def prune_run_cache(runs_dir: Path, *, preserve_run_id: str) -> None:
     if not runs_dir.is_dir():
         return
@@ -1003,6 +1045,22 @@ def is_managed_worktree_path(wt_raw: str, worktrees_root: Path) -> bool:
     )
 
 
+def is_registered_git_worktree(src_root: str, wt_resolved: Path) -> bool:
+    res = run_git(["worktree", "list", "--porcelain"], cwd=src_root)
+    if res.returncode != 0:
+        return False
+    for line in res.stdout.splitlines():
+        if line.startswith("worktree "):
+            cand = line[len("worktree ") :].strip()
+            if cand:
+                try:
+                    if Path(cand).resolve() == wt_resolved:
+                        return True
+                except OSError:
+                    continue
+    return False
+
+
 def remove_managed_worktree(
     *,
     wt_raw: str,
@@ -1021,6 +1079,9 @@ def remove_managed_worktree(
         if os.path.exists(wt_raw) or os.path.islink(wt_raw):
             rm_res = run_git(["worktree", "remove", "--force", wt_raw], cwd=src_root)
             if rm_res.returncode != 0:
+                if is_registered_git_worktree(src_root, wt_resolved):
+                    detail = rm_res.stderr.strip() or rm_res.stdout.strip() or f"exit code {rm_res.returncode}"
+                    return f"Git refused to remove registered worktree {wt_raw}: {detail}"
                 shutil.rmtree(wt_raw, ignore_errors=True)
         run_git(["worktree", "prune"], cwd=src_root)
         if wt_branch and wt_branch.startswith("codex-delegate/"):
@@ -1031,6 +1092,34 @@ def remove_managed_worktree(
     if os.path.exists(wt_raw) or os.path.islink(wt_raw):
         return f"Failed to remove worktree directory: {wt_raw}"
     return None
+
+
+def resolve_latest_cached_thread_id(runs_dir: Path) -> Optional[str]:
+    if not runs_dir.is_dir():
+        return None
+    newest: Optional[Tuple[float, str, str, str]] = None
+    try:
+        entries = list(runs_dir.iterdir())
+    except OSError:
+        return None
+    for entry in entries:
+        meta_file = entry / "meta.json"
+        if not meta_file.is_file():
+            continue
+        try:
+            mdata = json.loads(meta_file.read_text(encoding="utf-8"))
+            mtime = meta_file.stat().st_mtime
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(mdata, dict):
+            continue
+        tid = mdata.get("thread_id")
+        if not isinstance(tid, str) or not tid.strip() or tid.strip() == "last":
+            continue
+        cand = (mtime, str(mdata.get("started_at") or ""), entry.name, tid.strip())
+        if newest is None or cand[:3] > newest[:3]:
+            newest = cand
+    return newest[3] if newest is not None else None
 
 
 def _latest_run_had_worktree(runs_dir: Path) -> bool:
@@ -1654,6 +1743,10 @@ def execute_codex_run(args: argparse.Namespace) -> int:
     env = build_codex_env(home, nvm_candidates)
 
     cache_root = resolve_cache_dir(getattr(args, "cache_dir", None), home)
+    if args.subcommand == "reply" and target_thread == "last":
+        resolved_last_tid = resolve_latest_cached_thread_id(cache_root / "runs")
+        if resolved_last_tid is not None:
+            target_thread = resolved_last_tid
     run_id = make_run_id(args.subcommand)
     run_dir = cache_root / "runs" / run_id
     last_msg_path = run_dir / "last_message.md"
@@ -1753,7 +1846,9 @@ def execute_codex_run(args: argparse.Namespace) -> int:
         "launcher_path": launcher,
         "command": cmd,
         "runner_pid": os.getpid(),
+        "runner_start_id": get_process_start_id(os.getpid()),
         "pid": None,
+        "pid_start_id": None,
         "pgid": None,
         "exit_code": None,
         "timed_out": False,
@@ -1833,6 +1928,7 @@ def execute_codex_run(args: argparse.Namespace) -> int:
             return 127
 
         meta["pid"] = proc.pid
+        meta["pid_start_id"] = get_process_start_id(proc.pid)
         meta["pgid"] = proc.pid
         write_json_atomic(meta_path, meta)
 
@@ -2087,20 +2183,32 @@ def handle_cancel(args: argparse.Namespace) -> int:
             pass
 
         pid = mdata.get("pid") if isinstance(mdata.get("pid"), int) else None
+        pid_start_id = mdata.get("pid_start_id") if isinstance(mdata.get("pid_start_id"), str) else None
         pgid = mdata.get("pgid") if isinstance(mdata.get("pgid"), int) else pid
         runner_pid = mdata.get("runner_pid") if isinstance(mdata.get("runner_pid"), int) else None
+        runner_start_id = (
+            mdata.get("runner_start_id") if isinstance(mdata.get("runner_start_id"), str) else None
+        )
 
-        if runner_pid and runner_pid != os.getpid() and is_pid_alive(runner_pid):
+        runner_verified = bool(
+            runner_pid
+            and runner_pid != os.getpid()
+            and matches_process_identity(runner_pid, runner_start_id)
+        )
+        child_verified = matches_process_identity(pid, pid_start_id)
+
+        if runner_verified and runner_pid is not None:
             try:
                 os.kill(runner_pid, signal.SIGTERM)
             except OSError:
                 pass
 
-        terminate_pgid_by_id(pgid, pid)
+        if child_verified:
+            terminate_pgid_by_id(pgid, pid)
 
-        if runner_pid and runner_pid != os.getpid():
+        if runner_verified and runner_pid is not None:
             wait_deadline = time.monotonic() + 1.0
-            while time.monotonic() < wait_deadline and is_pid_alive(runner_pid):
+            while time.monotonic() < wait_deadline and matches_process_identity(runner_pid, runner_start_id):
                 time.sleep(0.03)
 
         # Ensure meta.json reflects status == "cancelled" even if wrapper had already died

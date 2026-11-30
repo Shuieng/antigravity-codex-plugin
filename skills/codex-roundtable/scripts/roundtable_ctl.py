@@ -5,9 +5,14 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
 import json
 import os
 import re
+import shlex
 import sys
 import urllib.error
 import urllib.request
@@ -505,7 +510,10 @@ def render_handoff_brief(
     custom_cache: bool = False,
 ) -> str:
     parent_id = ledger.get("parent_conversation_id") or "none"
-    cache_flag = f" --cache-dir {cache_root}" if custom_cache else ""
+    q_self = shlex.quote(str(SELF_SCRIPT_PATH))
+    q_codex = shlex.quote(str(CODEX_RUN_PATH))
+    q_rt = shlex.quote(ledger["roundtable_id"])
+    cache_flag = f" --cache-dir {shlex.quote(str(cache_root))}" if custom_cache else ""
     default_scope = [
         "Strict read-only deliberation: do not edit repository files, submit compute jobs, or touch sealed splits until settled and explicitly authorized.",
     ]
@@ -531,9 +539,9 @@ def render_handoff_brief(
         "",
         "## Protocol Bootstrap",
         "1. Activate the `codex-roundtable` skill and match the user's conversation language.",
-        f'2. Recover ledger state and bind this Conversation: `python3 {SELF_SCRIPT_PATH}{cache_flag} show --roundtable-id {ledger["roundtable_id"]} --conversation-id "$ANTIGRAVITY_CONVERSATION_ID"`',
-        f"3. Frame Round 1 as an unbiased `Neutral Brief` via `python3 {CODEX_RUN_PATH} start --cwd <repo_root> --prompt-file <neutral_brief.md>` while investigating primary sources independently in parallel.",
-        f"4. When settled, run `python3 {SELF_SCRIPT_PATH}{cache_flag} resolve --roundtable-id {ledger['roundtable_id']}` to emit `resolution_brief.md` and return to the parent Conversation.",
+        f'2. Recover ledger state and bind this Conversation: `python3 {q_self}{cache_flag} show --roundtable-id {q_rt} --conversation-id "$ANTIGRAVITY_CONVERSATION_ID"`',
+        f"3. Frame Round 1 as an unbiased `Neutral Brief` via `python3 {q_codex} start --cwd <repo_root> --prompt-file <neutral_brief.md>` while investigating primary sources independently in parallel.",
+        f"4. When settled, run `python3 {q_self}{cache_flag} resolve --roundtable-id {q_rt}` to emit `resolution_brief.md` and return to the parent Conversation.",
         "",
     ]
     return "\n".join(lines)
@@ -548,7 +556,9 @@ def render_handoff_prompt(
     cache_root: Path,
     custom_cache: bool,
 ) -> str:
-    cache_flag = f" --cache-dir {cache_root}" if custom_cache else ""
+    q_self = shlex.quote(str(SELF_SCRIPT_PATH))
+    q_rt = shlex.quote(roundtable_id)
+    cache_flag = f" --cache-dir {shlex.quote(str(cache_root))}" if custom_cache else ""
     parent_note = (
         f" Parent Conversation: conversation://{parent_conversation_id}."
         if parent_conversation_id
@@ -557,9 +567,9 @@ def render_handoff_prompt(
     return (
         f"Run a three-way roundtable (`codex-roundtable`) on: {topic}.{parent_note}\n"
         f"Read the self-contained Handoff Brief at `{brief_path}` and attach to Roundtable Ledger "
-        f'`{roundtable_id}` (`python3 {SELF_SCRIPT_PATH}{cache_flag} show --roundtable-id {roundtable_id} --conversation-id "$ANTIGRAVITY_CONVERSATION_ID"`). '
+        f'`{roundtable_id}` (`python3 {q_self}{cache_flag} show --roundtable-id {q_rt} --conversation-id "$ANTIGRAVITY_CONVERSATION_ID"`). '
         f"Follow strict read-only dual investigation with an unbiased Neutral Brief, evidence-gated "
-        f"Backstage Cross-Check, and conclude with `python3 {SELF_SCRIPT_PATH}{cache_flag} resolve --roundtable-id {roundtable_id}`."
+        f"Backstage Cross-Check, and conclude with `python3 {q_self}{cache_flag} resolve --roundtable-id {q_rt}`."
     )
 
 
@@ -705,8 +715,17 @@ def cmd_spawn(args: argparse.Namespace, cache_root: Path) -> int:
             fallback_reason = f"ConversationService unreachable or invalid response: {exc}"
 
     if new_conv_id:
-        ledger["conversation_id"] = new_conv_id
-        save_ledger(rt_dir, ledger)
+        lock_file = rt_dir / ".ledger.lock"
+        rt_dir.mkdir(parents=True, exist_ok=True)
+        with lock_file.open("w", encoding="utf-8") as lf:
+            if fcntl is not None:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+            latest_ledger = load_ledger(rt_dir) if (rt_dir / "ledger.json").is_file() else ledger
+            if not latest_ledger.get("conversation_id"):
+                latest_ledger["conversation_id"] = new_conv_id
+            latest_ledger["updated_at"] = utc_now_iso()
+            save_ledger(rt_dir, latest_ledger)
+            ledger = latest_ledger
         link = f"[{title}](conversation://{new_conv_id})"
         if args.json:
             print(
@@ -773,9 +792,11 @@ def render_resolution_brief(
     if not rejected and ledger.get("falsifiable_claims"):
         rejected = [f"Evaluated claim: {c}" for c in ledger["falsifiable_claims"]]
     scope = ledger.get("affected_scope") or []
+    q_codex = shlex.quote(str(CODEX_RUN_PATH))
+    q_brief = shlex.quote(str(brief_path))
     mandatory_review = (
         f"Mandatory post-implementation check in a brand-new `--fresh` Codex Thread: "
-        f"`python3 {CODEX_RUN_PATH} adversarial-review --fresh --spec {brief_path} --base <base-branch>`"
+        f"`python3 {q_codex} adversarial-review --fresh --spec {q_brief} --base <base-branch>`"
     )
     verify_items = append_unique(ledger.get("verification_criteria") or [], [mandatory_review])
 
@@ -869,9 +890,11 @@ def cmd_resolve(args: argparse.Namespace, cache_root: Path) -> int:
         if parent_id
         else None
     )
+    q_codex = shlex.quote(str(CODEX_RUN_PATH))
+    q_brief = shlex.quote(str(brief_path))
     exec_cmd = (
         f"Execute the settled Resolution Brief at {brief_path} "
-        f"and verify the diff in a --fresh Codex Thread via `python3 {CODEX_RUN_PATH} adversarial-review --fresh --spec {brief_path} --base <base-branch>`."
+        f"and verify the diff in a --fresh Codex Thread via `python3 {q_codex} adversarial-review --fresh --spec {q_brief} --base <base-branch>`."
     )
 
     if args.json:
@@ -953,16 +976,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_update.add_argument("--add-input-tokens", type=int, default=None)
     p_update.add_argument("--input-tokens", type=int, default=None)
     p_update.add_argument("--token-threshold", type=int, default=None)
-    p_update.add_argument("--add-fact", "--verified-fact", dest="add_facts", action="append", default=None)
+    p_update.add_argument("--add-fact", "--verified-fact", "--add-verified-fact", dest="add_facts", action="append", default=None)
     p_update.add_argument("--set-facts", nargs="*", default=None)
     p_update.add_argument("--clear-facts", action="store_true", default=False)
-    p_update.add_argument("--add-claim", "--falsifiable-claim", dest="add_claims", action="append", default=None)
+    p_update.add_argument("--add-claim", "--falsifiable-claim", "--add-falsifiable-claim", dest="add_claims", action="append", default=None)
     p_update.add_argument("--set-claims", nargs="*", default=None)
     p_update.add_argument("--clear-claims", action="store_true", default=False)
-    p_update.add_argument("--add-tradeoff", "--normative-tradeoff", dest="add_tradeoffs", action="append", default=None)
+    p_update.add_argument("--add-tradeoff", "--normative-tradeoff", "--add-normative-tradeoff", dest="add_tradeoffs", action="append", default=None)
     p_update.add_argument("--set-tradeoffs", nargs="*", default=None)
     p_update.add_argument("--clear-tradeoffs", action="store_true", default=False)
-    p_update.add_argument("--add-decision", "--locked-decision", dest="add_decisions", action="append", default=None)
+    p_update.add_argument("--add-decision", "--locked-decision", "--add-locked-decision", dest="add_decisions", action="append", default=None)
     p_update.add_argument("--set-decisions", nargs="*", default=None)
     p_update.add_argument("--clear-decisions", action="store_true", default=False)
     p_update.set_defaults(handler=cmd_update)
@@ -1006,10 +1029,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_resolve.add_argument("roundtable_id_pos", nargs="?", default=None)
     p_resolve.add_argument("--roundtable-id", "--id", dest="roundtable_id", default=None)
-    p_resolve.add_argument("--decision", dest="decisions", action="append", default=None)
-    p_resolve.add_argument("--rejected", action="append", default=None)
-    p_resolve.add_argument("--scope", action="append", default=None)
-    p_resolve.add_argument("--verify", "--verification", dest="verify", action="append", default=None)
+    p_resolve.add_argument("--decision", "--final-decision", dest="decisions", action="append", default=None)
+    p_resolve.add_argument("--rejected", "--rejected-alternative", dest="rejected", action="append", default=None)
+    p_resolve.add_argument("--scope", "--affected-scope", dest="scope", action="append", default=None)
+    p_resolve.add_argument("--verify", "--verification", "--verification-criterion", dest="verify", action="append", default=None)
     p_resolve.add_argument("--summary", default=None)
     p_resolve.add_argument("--parent-conversation-id", default=None)
     p_resolve.add_argument("--out", default=None)

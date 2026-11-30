@@ -438,11 +438,18 @@ def test_reply_and_fork_enforce_readonly_config_and_track_thread_lineage(tmp_pat
     assert argv_reply[-2:] == [base_tid, "-"]
     assert cap_reply["stdin"] == "Verify edge case on empty input."
 
-    # Also support `reply last` -> `--last`
+    # Also support `reply last`: resolves cached thread_id atomically when cache is populated,
+    # and falls back to `--last` when the cache has no prior runs.
     res_last = run_cli(["reply", "last"], env=env_reply, input_text="Continue latest")
     assert res_last.returncode == 0, res_last.stderr
     cap_last = json.loads(capture_file.read_text(encoding="utf-8"))
-    assert cap_last["argv"][-2:] == ["--last", "-"]
+    assert cap_last["argv"][-2:] == [base_tid, "-"]
+
+    empty_cache_env = {**env_reply, "CODEX_DELEGATE_CACHE_DIR": str(tmp_path / "empty-cache")}
+    res_last_empty = run_cli(["reply", "last"], env=empty_cache_env, input_text="Continue uncached latest")
+    assert res_last_empty.returncode == 0, res_last_empty.stderr
+    cap_last_empty = json.loads(capture_file.read_text(encoding="utf-8"))
+    assert cap_last_empty["argv"][-2:] == ["--last", "-"]
 
     # 2. fork <thread_id> emits new forked thread_id while recording parent_thread_id
     env_fork = {
@@ -1723,7 +1730,7 @@ def test_fork_write_creates_fresh_worktree_and_readonly_reply_resolves_prior_wor
     assert 'sandbox_mode="read-only"' in cap_ro_tid["argv"]
     assert Path(cap_ro_tid["effective_dir"]).resolve() == (wt_a / "pkg").resolve()
 
-    # 3. Read-only `reply last` (with explicit --cwd mapped from source repo subdir) runs inside wt_a/pkg AND passes --all
+    # 3. Read-only `reply last` (with explicit --cwd mapped from source repo subdir) atomically resolves tid_a + wt_a/pkg
     r_ro_last = run_cli(
         ["reply", "last", "--cwd", str(repo_dir / "pkg")],
         env=base_env,
@@ -1733,8 +1740,7 @@ def test_fork_write_creates_fresh_worktree_and_readonly_reply_resolves_prior_wor
     cap_ro_last = json.loads(capture_file.read_text(encoding="utf-8"))
     assert 'sandbox_mode="read-only"' in cap_ro_last["argv"]
     assert Path(cap_ro_last["effective_dir"]).resolve() == (wt_a / "pkg").resolve()
-    assert "--all" in cap_ro_last["argv"]
-    assert cap_ro_last["argv"][-3:] == ["--all", "--last", "-"]
+    assert cap_ro_last["argv"][-2:] == [tid_a, "-"]
 
     # 4. `fork <tid> --write` WITHOUT `--new-worktree` creates its own fresh isolated worktree by default
     r_fork_w = run_cli(
@@ -1977,17 +1983,66 @@ def test_relative_codex_bin_live_proxy_status_and_adversarial_multicommit_diff(
     assert "git show HEAD" in adv_main_stdin
 
 
+def test_cancel_skips_recycled_pids_and_cleanup_respects_git_worktree_lock(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    fake_codex = make_fake_codex(home / ".local" / "bin" / "codex")
+    cache_dir = tmp_path / "cache"
+    repo_dir = init_git_repo(tmp_path / "repo")
 
+    env = {
+        "HOME": str(home),
+        "PATH": f"{fake_codex.parent}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+        "CODEX_DELEGATE_CACHE_DIR": str(cache_dir),
+    }
 
+    # 1. Start an unrelated live bystander process, then forge a stale running meta.json
+    # pointing at bystander.pid with a mismatched start_id -> `cancel` must NOT kill bystander!
+    bystander = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    try:
+        stale_run_id = "20261130T000000Z-start-deadbeef"
+        stale_dir = cache_dir / "runs" / stale_run_id
+        stale_dir.mkdir(parents=True)
+        (stale_dir / "meta.json").write_text(
+            json.dumps(
+                {
+                    "run_id": stale_run_id,
+                    "subcommand": "start",
+                    "status": "running",
+                    "runner_pid": bystander.pid,
+                    "runner_start_id": "proc_starttime:0",
+                    "pid": bystander.pid,
+                    "pid_start_id": "proc_starttime:0",
+                    "pgid": bystander.pid,
+                    "errors": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+        res_cancel = run_cli(["cancel", stale_run_id], env=env)
+        assert res_cancel.returncode == 0, res_cancel.stderr
+        assert bystander.poll() is None, "cancel signaled an unrelated recycled PID!"
+        updated_meta = json.loads((stale_dir / "meta.json").read_text(encoding="utf-8"))
+        assert updated_meta["status"] == "cancelled"
+    finally:
+        bystander.terminate()
+        bystander.wait(timeout=3)
 
+    # 2. Create a real delegated worktree, lock it with `git worktree lock`, and confirm
+    # `cleanup` surfaces Git's refusal rather than deleting the locked worktree directory!
+    res_wt = run_cli(["start", "--write", "--cwd", str(repo_dir)], env=env, input_text="No-op")
+    assert res_wt.returncode == 0, res_wt.stderr
+    wt_run_id = extract_run_id(res_wt.stdout)
+    wt_path = cache_dir / "worktrees" / wt_run_id
+    assert wt_path.is_dir()
 
+    subprocess.run(["git", "worktree", "lock", str(wt_path)], cwd=repo_dir, check=True, capture_output=True)
+    res_clean_locked = run_cli(["cleanup", wt_run_id], env=env)
+    assert res_clean_locked.returncode != 0
+    assert wt_path.is_dir(), "cleanup deleted a git-locked worktree!"
 
-
-
-
-
-
-
-
-
+    subprocess.run(["git", "worktree", "unlock", str(wt_path)], cwd=repo_dir, check=True, capture_output=True)
+    res_clean_unlocked = run_cli(["cleanup", wt_run_id], env=env)
+    assert res_clean_unlocked.returncode == 0, res_clean_unlocked.stderr
+    assert not wt_path.exists()
 

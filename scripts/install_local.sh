@@ -159,10 +159,6 @@ backup_single_standalone_skill() {
   local backup_path="${BACKUP_ROOT}/${skill_name}"
   local meta_file="${BACKUP_ROOT}/.meta.${skill_name}.json"
 
-  if [[ ! -e "${standalone_path}" && ! -L "${standalone_path}" ]]; then
-    return 1
-  fi
-
   mkdir -p "${BACKUP_ROOT}"
   local now_iso
   now_iso="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
@@ -178,26 +174,27 @@ backup_single_standalone_skill() {
     cat > "${meta_file}" <<EOF
 {"backed_up_at": "$(json_escape "${now_iso}")", "original_path": "$(json_escape "${standalone_path}")", "backup_path": "$(json_escape "${backup_path}")", "source_type": "${src_type}"}
 EOF
+    BACKUP_MANIFEST_CHANGED="true"
     echo "[OK] Backed up standalone skill ${standalone_path} -> ${backup_path}"
-    return 0
   else
     local stamp extra_dst
     stamp="$(date -u +"%Y%m%dT%H%M%SZ")-$$"
     extra_dst="${BACKUP_ROOT}/${skill_name}.${stamp}"
     mv "${standalone_path}" "${extra_dst}"
     echo "[OK] Preserved primary backup at ${backup_path}; archived duplicate standalone skill -> ${extra_dst}"
-    return 1
   fi
 }
 
 backup_standalone_skills_if_present() {
-  local skill_name changed="false"
+  local skill_name standalone_path
+  BACKUP_MANIFEST_CHANGED="false"
   for skill_name in "${STANDALONE_SKILL_NAMES[@]}"; do
-    if backup_single_standalone_skill "${skill_name}"; then
-      changed="true"
+    standalone_path="${GEMINI_CONFIG_DIR}/skills/${skill_name}"
+    if [[ -e "${standalone_path}" || -L "${standalone_path}" ]]; then
+      backup_single_standalone_skill "${skill_name}"
     fi
   done
-  if [[ "${changed}" == "true" ]]; then
+  if [[ "${BACKUP_MANIFEST_CHANGED}" == "true" ]]; then
     write_backup_manifest
   fi
 }

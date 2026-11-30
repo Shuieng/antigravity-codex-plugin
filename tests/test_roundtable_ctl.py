@@ -682,6 +682,7 @@ _PY39_STDLIB_FALLBACK = frozenset(
         "contextlib",
         "datetime",
         "errno",
+        "fcntl",
         "functools",
         "hashlib",
         "http",
