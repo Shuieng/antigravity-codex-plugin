@@ -103,11 +103,20 @@ resolve_canonical_dir_slot() {
 }
 
 guard_repo_plugin_overlap() {
-  local canon_repo canon_plugin
+  local canon_repo canon_plugin canon_backup
   canon_repo="$(cd -P "${REPO_ROOT}" && pwd -P)"
   canon_plugin="$(resolve_canonical_dir_slot "${PLUGIN_DIR}")"
+  canon_backup="$(resolve_canonical_dir_slot "${BACKUP_ROOT}")"
   if [[ "${canon_plugin}" == "${canon_repo}" || "${canon_plugin}" == "${canon_repo}/"* || "${canon_repo}" == "${canon_plugin}/"* ]]; then
     echo "Error: Refusing ${SUBCOMMAND}: plugin directory (${canon_plugin}) equals or overlaps repository root (${canon_repo}). Clone the repository outside ${GEMINI_CONFIG_DIR}/plugins/ first." >&2
+    exit 1
+  fi
+  if [[ "${canon_plugin}" == "${canon_backup}" || "${canon_backup}" == "${canon_plugin}/"* || "${canon_plugin}" == "${canon_backup}/"* ]]; then
+    echo "Error: Refusing ${SUBCOMMAND}: backup directory (${canon_backup}) overlaps plugin directory (${canon_plugin})." >&2
+    exit 1
+  fi
+  if [[ ! -L "${PLUGIN_DIR}" && -d "${PLUGIN_DIR}" && -e "${PLUGIN_DIR}/.git" ]]; then
+    echo "Error: Refusing ${SUBCOMMAND}: ${PLUGIN_DIR} contains an unmanaged .git checkout." >&2
     exit 1
   fi
 }
@@ -232,12 +241,10 @@ do_install() {
 
   for item in "${RUNTIME_ITEMS[@]}"; do
     dst="${PLUGIN_DIR}/${item}"
-    if [[ -L "${dst}" ]]; then
-      rm -f "${dst}"
-    elif [[ -e "${dst}" ]]; then
+    if [[ ! -L "${dst}" && -d "${dst}" ]]; then
       rm -rf "${dst}"
     fi
-    ln -s "${REPO_ROOT}/${item}" "${dst}"
+    ln -snf "${REPO_ROOT}/${item}" "${dst}"
   done
 
   echo "[OK] Installed ${PLUGIN_NAME} at ${PLUGIN_DIR}"

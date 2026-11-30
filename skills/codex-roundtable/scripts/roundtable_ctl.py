@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
 try:
     import fcntl
@@ -102,6 +103,20 @@ def render_ledger_markdown(ledger: dict[str, Any]) -> str:
         "",
     ]
     return "\n".join(lines)
+
+
+@contextlib.contextmanager
+def ledger_lock(rt_dir: Path):
+    rt_dir.mkdir(parents=True, exist_ok=True)
+    lock_file = rt_dir / ".ledger.lock"
+    with lock_file.open("w", encoding="utf-8") as lf:
+        if fcntl is not None:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            if fcntl is not None:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
 
 
 def save_ledger(rt_dir: Path, ledger: dict[str, Any]) -> tuple[Path, Path]:
@@ -328,6 +343,11 @@ def cmd_show(args: argparse.Namespace, cache_root: Path) -> int:
 def cmd_update(args: argparse.Namespace, cache_root: Path) -> int:
     target_id = args.roundtable_id or args.roundtable_id_pos
     rt_dir = resolve_existing_roundtable_dir(cache_root, target_id)
+    with ledger_lock(rt_dir):
+        return _cmd_update_locked(args, rt_dir)
+
+
+def _cmd_update_locked(args: argparse.Namespace, rt_dir: Path) -> int:
     ledger = load_ledger(rt_dir)
 
     if args.token_threshold is not None:
@@ -851,6 +871,11 @@ def render_resolution_brief(
 def cmd_resolve(args: argparse.Namespace, cache_root: Path) -> int:
     target_id = args.roundtable_id or args.roundtable_id_pos
     rt_dir = resolve_existing_roundtable_dir(cache_root, target_id)
+    with ledger_lock(rt_dir):
+        return _cmd_resolve_locked(args, rt_dir)
+
+
+def _cmd_resolve_locked(args: argparse.Namespace, rt_dir: Path) -> int:
     ledger = load_ledger(rt_dir)
 
     if args.parent_conversation_id is not None:

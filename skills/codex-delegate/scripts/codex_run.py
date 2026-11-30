@@ -4,7 +4,12 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 from datetime import datetime, timezone
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
 import json
 import math
 import os
@@ -244,6 +249,30 @@ def _probe_proxy_tcp_reachability(proxy_url: Optional[str]) -> Optional[bool]:
         return False
 
 
+def redact_proxy_url(raw_url: Optional[str]) -> Optional[str]:
+    if not raw_url:
+        return None
+    candidate = raw_url.strip()
+    if not candidate:
+        return None
+    has_scheme = "://" in candidate
+    parse_target = candidate if has_scheme else f"http://{candidate}"
+    try:
+        parsed = urllib.parse.urlsplit(parse_target)
+    except ValueError:
+        return "[REDACTED_PROXY_URL]" if "@" in candidate else candidate
+    if parsed.username is None and parsed.password is None:
+        return candidate
+    host = parsed.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    netloc = f"***@{host}"
+    if parsed.port is not None:
+        netloc = f"{netloc}:{parsed.port}"
+    rebuilt = urllib.parse.urlunsplit((parsed.scheme if has_scheme else "", netloc, parsed.path, parsed.query, parsed.fragment))
+    return rebuilt if has_scheme else rebuilt.lstrip("/")
+
+
 def inspect_proxy_launcher(home: Path, launcher: Optional[str], resolved_binary: Optional[str]) -> Dict[str, Any]:
     local_launcher = home / ".local" / "bin" / "codex"
     local_exists = local_launcher.is_file() and os.access(local_launcher, os.X_OK)
@@ -290,6 +319,7 @@ def inspect_proxy_launcher(home: Path, launcher: Optional[str], resolved_binary:
                 break
 
     proxy_reachable = _probe_proxy_tcp_reachability(effective_proxy_url)
+    safe_proxy_url = redact_proxy_url(effective_proxy_url)
     return {
         "detected": bool(proxy_env_exists or env_proxy or wrapper_mentions_proxy),
         "using_local_wrapper": using_local_wrapper,
@@ -298,7 +328,7 @@ def inspect_proxy_launcher(home: Path, launcher: Optional[str], resolved_binary:
         "proxy_env_path": str(proxy_env_path),
         "proxy_env_exists": proxy_env_exists,
         "env_proxy_configured": env_proxy,
-        "proxy_url": effective_proxy_url,
+        "proxy_url": safe_proxy_url,
         "proxy_reachable": proxy_reachable,
     }
 
@@ -997,8 +1027,14 @@ def find_git_binary() -> str:
     return shutil.which("git", path=fallback_path) or "git"
 
 
+READONLY_GIT_SUBCOMMANDS = {"status", "rev-parse", "merge-base", "diff", "show", "log"}
+
+
 def run_git(git_args: List[str], *, cwd: Optional[str] = None) -> subprocess.CompletedProcess[str]:
     cmd = [find_git_binary()]
+    first = git_args[0] if git_args else ""
+    if first in READONLY_GIT_SUBCOMMANDS or (first == "worktree" and len(git_args) >= 2 and git_args[1] == "list"):
+        cmd.append("--no-optional-locks")
     if cwd is not None:
         cmd.extend(["-C", cwd])
     cmd.extend(git_args)
@@ -1091,12 +1127,67 @@ def remove_managed_worktree(
 
     if os.path.exists(wt_raw) or os.path.islink(wt_raw):
         return f"Failed to remove worktree directory: {wt_raw}"
+    try:
+        (_worktree_lock_path(worktrees_root, wt_resolved)).unlink(missing_ok=True)
+    except OSError:
+        pass
     return None
 
 
-def resolve_latest_cached_thread_id(runs_dir: Path) -> Optional[str]:
+def _worktree_lock_path(worktrees_root: Path, wt_path: Path) -> Path:
+    locks_dir = worktrees_root.parent / "locks"
+    locks_dir.mkdir(parents=True, exist_ok=True)
+    return locks_dir / f"{wt_path.name}.lock"
+
+
+@contextlib.contextmanager
+def hold_worktree_shared_lock(wt_raw: Optional[str], worktrees_root: Path):
+    if not wt_raw or fcntl is None or not is_managed_worktree_path(wt_raw, worktrees_root):
+        yield
+        return
+    worktrees_root.mkdir(parents=True, exist_ok=True)
+    lpath = _worktree_lock_path(worktrees_root, Path(wt_raw).resolve())
+    lf = lpath.open("a+", encoding="utf-8")
+    try:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_SH)
+        yield
+    finally:
+        try:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        lf.close()
+
+
+def is_worktree_locked_by_runner(wt_raw: str, worktrees_root: Path) -> bool:
+    if fcntl is None or not is_managed_worktree_path(wt_raw, worktrees_root):
+        return False
+    lpath = _worktree_lock_path(worktrees_root, Path(wt_raw).resolve())
+    if not lpath.exists():
+        return False
+    try:
+        with lpath.open("a+", encoding="utf-8") as lf:
+            try:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            else:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+                return False
+    except OSError:
+        return False
+
+
+def resolve_latest_cached_thread_id(runs_dir: Path, *, requested_cwd: Optional[str] = None) -> Optional[str]:
     if not runs_dir.is_dir():
         return None
+    req_path = Path(requested_cwd).resolve() if requested_cwd else None
+    req_git_root: Optional[Path] = None
+    if req_path is not None:
+        top = run_git(["rev-parse", "--show-toplevel"], cwd=str(req_path))
+        if top.returncode == 0 and top.stdout.strip():
+            req_git_root = Path(top.stdout.strip()).resolve()
+
     newest: Optional[Tuple[float, str, str, str]] = None
     try:
         entries = list(runs_dir.iterdir())
@@ -1116,6 +1207,22 @@ def resolve_latest_cached_thread_id(runs_dir: Path) -> Optional[str]:
         tid = mdata.get("thread_id")
         if not isinstance(tid, str) or not tid.strip() or tid.strip() == "last":
             continue
+        if req_path is not None:
+            m_src = mdata.get("source_repo_root")
+            m_wt = mdata.get("worktree_path")
+            m_cwd = mdata.get("cwd")
+            matched = False
+            for raw_p in (m_src, m_wt, m_cwd):
+                if isinstance(raw_p, str) and raw_p:
+                    try:
+                        rp = Path(raw_p).resolve()
+                        if req_path == rp or req_path.is_relative_to(rp) or (req_git_root is not None and req_git_root == rp):
+                            matched = True
+                            break
+                    except OSError:
+                        continue
+            if not matched:
+                continue
         cand = (mtime, str(mdata.get("started_at") or ""), entry.name, tid.strip())
         if newest is None or cand[:3] > newest[:3]:
             newest = cand
@@ -1245,7 +1352,7 @@ def _build_reused_worktree_workspace(
             mapped = wt_root / Path(target_cwd).resolve().relative_to(src_path)
         else:
             mapped = wt_root
-    if not mapped.is_dir():
+    if not mapped.is_dir() or not mapped.resolve().is_relative_to(wt_root):
         mapped = wt_root
     return {
         "sandbox_mode": sandbox_mode,
@@ -1356,7 +1463,7 @@ def prepare_workspace_and_sandbox(
             )
 
     mapped_dir = wt_path / rel_sub
-    if not mapped_dir.is_dir():
+    if not mapped_dir.is_dir() or not mapped_dir.resolve().is_relative_to(wt_path.resolve()):
         mapped_dir = wt_path
 
     return {
@@ -1744,7 +1851,10 @@ def execute_codex_run(args: argparse.Namespace) -> int:
 
     cache_root = resolve_cache_dir(getattr(args, "cache_dir", None), home)
     if args.subcommand == "reply" and target_thread == "last":
-        resolved_last_tid = resolve_latest_cached_thread_id(cache_root / "runs")
+        resolved_last_tid = resolve_latest_cached_thread_id(
+            cache_root / "runs",
+            requested_cwd=target_cwd if cwd_arg is not None else None,
+        )
         if resolved_last_tid is not None:
             target_thread = resolved_last_tid
     run_id = make_run_id(args.subcommand)
@@ -1765,6 +1875,42 @@ def execute_codex_run(args: argparse.Namespace) -> int:
         sys.stderr.write(f"Error: {exc}\n")
         return 2
 
+    with hold_worktree_shared_lock(ws["worktree_path"], cache_root / "worktrees"):
+        return _execute_codex_run_with_workspace(
+            args,
+            home=home,
+            cache_root=cache_root,
+            launcher=launcher,
+            env=env,
+            run_id=run_id,
+            run_dir=run_dir,
+            last_msg_path=last_msg_path,
+            ws=ws,
+            target_thread=target_thread,
+            is_review_sub=is_review_sub,
+            prompt_text=prompt_text,
+            max_inline_bytes=max_inline_bytes,
+            timeout_seconds=timeout_seconds,
+        )
+
+
+def _execute_codex_run_with_workspace(
+    args: argparse.Namespace,
+    *,
+    home: Path,
+    cache_root: Path,
+    launcher: str,
+    env: Dict[str, str],
+    run_id: str,
+    run_dir: Path,
+    last_msg_path: Path,
+    ws: Dict[str, Any],
+    target_thread: Optional[str],
+    is_review_sub: bool,
+    prompt_text: str,
+    max_inline_bytes: int,
+    timeout_seconds: Optional[float],
+) -> int:
     effective_cwd = ws["effective_cwd"]
     sandbox_mode = ws["sandbox_mode"]
 
@@ -2338,17 +2484,19 @@ def handle_cleanup(args: argparse.Namespace) -> int:
             and str(Path(other_meta["worktree_path"]).resolve()) == wt_resolved_str
         ]
         active_holders = [other_rid for other_rid, _, other_meta in sharing_runs if is_meta_run_active(other_meta)]
-        if active_holders and not force:
+        wt_locked = is_worktree_locked_by_runner(wt_raw, worktrees_root)
+        if (active_holders or wt_locked) and not force:
+            holder_list = active_holders or [rid]
             skipped.append(
                 {
                     "run_id": rid,
                     "worktree_path": wt_raw,
                     "reason": "active_run",
-                    "active_runs": active_holders,
+                    "active_runs": holder_list,
                 }
             )
             if not clean_all:
-                msg = f"Run {active_holders[0]} is still active; cancel it first or pass --force."
+                msg = f"Run {holder_list[0]} is still active; cancel it first or pass --force."
                 errors.append(msg)
                 sys.stderr.write(f"Error: {msg}\n")
             continue
