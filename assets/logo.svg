@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" fill="none" role="img" aria-label="Codex Delegate logo">
+  <!-- Transparent 10.9% outer margin (28px on each side of 256x256 canvas) -->
+  <!-- High-contrast rounded badge with subtle light border so it pops on both dark and light UI themes -->
+  <rect x="28" y="28" width="200" height="200" rx="44" fill="#0F172A" stroke="#38BDF8" stroke-width="6"/>
+
+  <!-- Terminal delegation chevron (>_ async runner) -->
+  <path d="M68 96L104 128L68 160" stroke="#38BDF8" stroke-width="14" stroke-linecap="round" stroke-linejoin="round"/>
+  <line x1="114" y1="160" x2="148" y2="160" stroke="#E2E8F0" stroke-width="14" stroke-linecap="round"/>
+
+  <!-- Three-node roundtable triad on upper-right -->
+  <line x1="168" y1="84" x2="148" y2="118" stroke="#94A3B8" stroke-width="5" stroke-linecap="round"/>
+  <line x1="168" y1="84" x2="188" y2="118" stroke="#94A3B8" stroke-width="5" stroke-linecap="round"/>
+  <line x1="148" y1="118" x2="188" y2="118" stroke="#94A3B8" stroke-width="5" stroke-linecap="round"/>
+  <circle cx="168" cy="84" r="10" fill="#F8FAFC"/>
+  <circle cx="148" cy="118" r="10" fill="#38BDF8"/>
+  <circle cx="188" cy="118" r="10" fill="#34D399"/>
+</svg>

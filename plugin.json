@@ -1,0 +1,15 @@
+{
+  "name": "codex-delegate",
+  "displayName": "Codex Delegate",
+  "version": "0.1.0",
+  "description": "Asynchronous Codex CLI delegation, isolated worktree mutations, adversarial code reviews, and evidence-gated three-way roundtables without synchronous MCP timeouts.",
+  "logo": "assets/logo.svg",
+  "author": "Shuieng Yuan",
+  "homepage": "https://github.com/yss-off/antigravity-codex-plugin",
+  "repository": "https://github.com/yss-off/antigravity-codex-plugin",
+  "suggestedPrompts": [
+    "Check Codex CLI readiness and delegate a deep read-only architectural audit in the background",
+    "Run a fresh adversarial review on my uncommitted changes against the settled specification",
+    "Start a three-way roundtable with Codex to evaluate trade-offs on our design options"
+  ]
+}
