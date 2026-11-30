@@ -93,7 +93,7 @@ git clone https://github.com/yss-off/antigravity-codex-plugin.git
 cd antigravity-codex-plugin
 
 # 将纯净运行时资产软链至 ~/.gemini/config/plugins/codex-delegate
-# 若原先存在独立的 ~/.gemini/config/skills/codex-roundtable，会自动安全备份至缓存目录
+# 若原先存在独立的 codex-roundtable 或 codex-delegate 技能目录，会自动安全备份至缓存目录
 ./scripts/install_local.sh install
 
 # 查看安装状态、软链目标与备份状态（支持键值文本或 --json）
@@ -111,7 +111,7 @@ python3 skills/codex-delegate/scripts/codex_run.py status
 
 ```bash
 # 移除 ~/.gemini/config/plugins/codex-delegate，并从 ~/.cache/codex-delegate/backup/
-# 自动恢复安装前备份的独立 codex-roundtable 技能目录
+# 自动恢复安装前备份的独立 codex-roundtable 与 codex-delegate 技能目录
 ./scripts/install_local.sh uninstall
 ```
 
@@ -126,14 +126,14 @@ python3 skills/codex-delegate/scripts/codex_run.py status
 
 | 子命令 | 默认沙箱策略 | 功能说明 |
 | :--- | :--- | :--- |
-| `status` | 只读探针 | 检查 Codex 启动器解析来源、本机代理封装状态、CLI 版本号、默认配置与缓存路径。 |
-| `start` | `read-only` | 通过 `--prompt-file`、`--prompt` 或标准输入（`-`）启动新 `Codex Thread`；支持 `--write`（默认隔离 Worktree）与 `--in-place`。 |
-| `reply` | `read-only` | 续接已有 `Codex Thread`（指定 `<thread_id>` 或 `--last`），强制只读沙箱并完整落盘运行缓存。 |
-| `fork` | `read-only` | 从已有 `<thread_id>` 分叉出全新的 `Codex Thread`，在不污染原主线的前提下探索备选方案。 |
-| `review` | `read-only` | 执行代码缺陷与回归风险审查（支持 `--uncommitted`、`--base <branch>`、`--commit <sha>` 或自定义审查重点）。 |
+| `status` | 只读探针 | 检查 Codex 启动器解析来源、代理 TCP 连通性（`proxy_url`、`proxy_reachable`）、CLI 版本号、默认配置与缓存路径。 |
+| `start` | `read-only` | 通过 `--prompt-file` 或标准输入（`-`）启动新 `Codex Thread`；支持 `--fresh`、`--write`（默认隔离 Worktree）与 `--in-place`。 |
+| `reply` | `read-only` | 续接已有 `Codex Thread`（指定 `<thread_id>` 或 `--last`），自动进入该线程未清理的隔离 Worktree 并强制沙箱边界。 |
+| `fork` | `read-only` | 从已有 `<thread_id>` 分叉出全新的 `Codex Thread`（传入 `--write` 时默认创建全新的独立隔离 Worktree）。 |
+| `review` | `read-only` | 执行代码缺陷与回归风险审查（支持 `--uncommitted`、`--base <branch>`、`--commit <sha>` 或经 `stdin`/`--prompt-file` 传入审查重点）。 |
 | `adversarial-review` | `read-only`（`--fresh`） | 以审慎质疑视角审查架构假设、回滚隐患与边界漏测，要求精确到 `file:line`，支持 `--spec <path>` 逐项核对规范或决议。 |
 | `cancel` | 进程组终止 | 向指定 `<run_id>` 的整个子进程组发送终止信号（`SIGTERM` $\rightarrow$ `SIGKILL`），并将 `meta.json` 标记为已取消。 |
-| `cleanup` | Worktree 清理 | 按 `<run_id>` 或 `--all` 安全清理委派产生的临时 Git Worktree，不影响主工作区。 |
+| `cleanup` | Worktree 清理 | 按 `<run_id>` 或 `--all` 安全清理 `<cache_dir>/worktrees/` 下的临时 Git Worktree，不影响主工作区。 |
 
 ```bash
 RUNNER="skills/codex-delegate/scripts/codex_run.py"
@@ -144,16 +144,20 @@ python3 "$RUNNER" status
 # 发起高推理强度只读架构审计（后台运行无 3 分钟截断）
 python3 "$RUNNER" start --cwd . --reasoning-effort xhigh --prompt-file brief.md
 
-# 续接或分叉已有 Codex Thread
-python3 "$RUNNER" reply <thread_id> --prompt "补充核查异常恢复路径上的边界条件。"
-python3 "$RUNNER" fork <thread_id> --prompt "探索不引入锁的替代实现方案。"
+# 通过标准输入（heredoc）续接或分叉已有 Codex Thread，避免 Shell 转义损坏
+python3 "$RUNNER" reply <thread_id> - <<'EOF'
+补充核查异常恢复路径上的边界条件。
+EOF
+python3 "$RUNNER" fork <thread_id> - <<'EOF'
+探索不引入锁的替代实现方案。
+EOF
 
 # 在隔离 Git Worktree 中执行授权的代码修改（主工作区保持干净，便于先审 Diff）
 python3 "$RUNNER" start --cwd . --write --prompt-file task.md
 
 # 常规代码审查与对照决议简报的 --fresh 对抗式审查
 python3 "$RUNNER" review --cwd . --uncommitted
-python3 "$RUNNER" adversarial-review --fresh --cwd . --uncommitted --spec resolution_brief.md
+python3 "$RUNNER" adversarial-review --fresh --cwd . --spec resolution_brief.md --base main
 
 # 取消正在运行的后台任务，或清理已结束的临时 Worktree
 python3 "$RUNNER" cancel <run_id>
@@ -176,7 +180,7 @@ RT_CTL="skills/codex-roundtable/scripts/roundtable_ctl.py"
 
 # 原地初始化圆桌台账，或派生独立讨论 Conversation
 python3 "$RT_CTL" init --topic "Worktree 隔离写策略设计"
-python3 "$RT_CTL" spawn --topic "Worktree 隔离写策略设计" --question "对比自管 git worktree 与 codex --worktree 的可观测性"
+python3 "$RT_CTL" spawn --topic "Worktree 隔离写策略设计" --question "对比自管 Git Worktree 隔离写入与原地直接修改的可观测性"
 
 # 记录每轮事实、主张与 Token 水位，并检查是否建议轮换线程
 python3 "$RT_CTL" update --roundtable-id <id> --codex-thread-id <tid> --increment-round --add-input-tokens 42000 --add-fact "codex_run.py 默认使用 start_new_session=True"
@@ -190,11 +194,11 @@ python3 "$RT_CTL" resolve --roundtable-id <id> --decision "--write 默认在隔�
 
 ## 安全护栏
 
-- **探索与审查默认强制只读沙箱**：`start`、`reply`、`fork`、`review` 与 `adversarial-review` 默认显式注入 `read-only` 沙箱，不盲信本机 `~/.codex/config.toml` 的全局默认配置；禁止通过 `-c/--config` 篡改 `sandbox_mode`，且绝不暴露 `--dangerously-bypass-approvals-and-sandbox`。
-- **写操作默认采用隔离 `--worktree`**：传入 `--write` 时默认在独立 Git Worktree 中执行修改并将路径记录在 `meta.json` 中，让你先审阅 Diff 再决定合并或丢弃；在非 Git 目录中调用 `--write` 若未显式附加 `--in-place` 会立即报错拒绝，防止静默直接改写文件。
-- **标准输入 / 文件句柄传输提示词**：所有提示词均经 `stdin` 或 `--prompt-file` 传递，避免多行代码、引号、反引号与数学公式在 Shell 字符串拼接时发生转义损坏。
+- **探索与审查默认强制只读沙箱**：`start`、`reply`、`fork`、`review` 与 `adversarial-review` 默认显式注入 `read-only` 沙箱，不盲信本机 `~/.codex/config.toml` 的全局默认配置；禁止通过 `-c/--config` 篡改 `sandbox_mode`、`sandbox_permissions`、`approval_policy` 或 `dangerously_bypass*`，`--add-dir` 仅允许配合 `--write` 使用，且绝不暴露 `--dangerously-bypass-approvals-and-sandbox`。
+- **写操作默认采用 `--write` 隔离 Worktree**：传入 `--write` 时默认在独立 Git Worktree 中执行修改并将路径记录在 `meta.json` 中，让你先审阅 Diff 再决定合并或丢弃；在非 Git 目录中调用 `--write` 若未显式附加 `--in-place` 会立即报错拒绝，防止静默直接改写文件。
+- **标准输入 / 文件句柄传输提示词**：所有提示词均严格经由 `stdin` 或 `--prompt-file` 传递（不提供内联命令字符串参数），避免多行代码、引号、反引号与数学公式在 Shell 字符串拼接时发生转义损坏。
 - **进程组原子回收**：每次调用均在独立会话进程组中启动子进程，`cancel` 或 `SIGINT`/`SIGTERM` 会连同整个子进程树一并终止，防止孤儿进程在后台空耗配额。
-- **实现后强制 `--fresh` 全新线程审查**：圆桌定稿进入代码实现后，必须开启全新的 `--fresh` `Codex Thread` 对照 `Resolution Brief` 执行 `adversarial-review`，杜绝共同设计线程自我审查的盲区。
+- **实现后强制 `--fresh` 全新线程审查**：圆桌定稿进入代码实现后，必须开启全新的 `--fresh` `Codex Thread` 对照 `Resolution Brief` 执行 `adversarial-review --fresh --spec <resolution_brief.md> --base <branch>`，杜绝共同设计线程自我审查的盲区。
 
 ---
 

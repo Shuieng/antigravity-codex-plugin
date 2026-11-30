@@ -13,11 +13,13 @@ import re
 import select
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
+import urllib.parse
 import uuid
 from xml.sax.saxutils import escape as xml_escape, quoteattr as xml_quoteattr
 
@@ -139,9 +141,11 @@ def resolve_codex_launcher(home: Path, nvm_candidates: Optional[List[Dict[str, A
 
     override = os.environ.get("CODEX_BIN", "").strip()
     if override:
-        expanded = str(expand_path(override, home)) if override.startswith("~") else override
-        found = shutil.which(expanded, path=os.environ.get("PATH")) if os.sep not in expanded else expanded
-        return (found or expanded), "CODEX_BIN"
+        has_sep = (os.sep in override) or bool(os.altsep and os.altsep in override)
+        if override.startswith("~") or has_sep:
+            return str(expand_path(override, home)), "CODEX_BIN"
+        found = shutil.which(override, path=os.environ.get("PATH"))
+        return (os.path.abspath(found) if found else override), "CODEX_BIN"
 
     local_launcher = home / ".local" / "bin" / "codex"
     if local_launcher.is_file() and os.access(local_launcher, os.X_OK):
@@ -180,6 +184,66 @@ def resolve_underlying_codex(launcher: Optional[str], env: Dict[str, str]) -> Op
     return launcher if os.path.isfile(launcher) and os.access(launcher, os.X_OK) else None
 
 
+PROXY_ENV_KEYS = ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy")
+
+
+def _parse_shell_env_file(env_file: Path) -> Dict[str, str]:
+    parsed: Dict[str, str] = {}
+    if not env_file.is_file():
+        return parsed
+    try:
+        lines = env_file.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return parsed
+    for raw_line in lines:
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export ") or line.startswith("export\t"):
+            line = line[6:].strip()
+        if "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        key = k.strip()
+        val = v.strip()
+        if not key:
+            continue
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+            val = val[1:-1].strip()
+        else:
+            val = val.split("#", 1)[0].strip()
+        if val:
+            parsed[key] = val
+    return parsed
+
+
+def _probe_proxy_tcp_reachability(proxy_url: Optional[str]) -> Optional[bool]:
+    if not proxy_url:
+        return None
+    candidate = proxy_url if "://" in proxy_url else f"http://{proxy_url}"
+    try:
+        split = urllib.parse.urlsplit(candidate)
+        host = split.hostname
+        port = split.port
+    except ValueError:
+        return False
+    if not host:
+        return False
+    if port is None:
+        scheme = (split.scheme or "http").lower()
+        if scheme == "https":
+            port = 443
+        elif scheme.startswith("socks"):
+            port = 1080
+        else:
+            port = 80
+    try:
+        with socket.create_connection((host, port), timeout=1.0):
+            return True
+    except OSError:
+        return False
+
+
 def inspect_proxy_launcher(home: Path, launcher: Optional[str], resolved_binary: Optional[str]) -> Dict[str, Any]:
     local_launcher = home / ".local" / "bin" / "codex"
     local_exists = local_launcher.is_file() and os.access(local_launcher, os.X_OK)
@@ -188,10 +252,14 @@ def inspect_proxy_launcher(home: Path, launcher: Optional[str], resolved_binary:
     proxy_env_path = cfg_base / "codex" / "clash-proxy.env"
     proxy_env_exists = proxy_env_path.is_file()
 
-    env_proxy = any(
-        bool(os.environ.get(k, "").strip())
-        for k in ("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "https_proxy", "http_proxy", "all_proxy")
-    )
+    env_proxy_url: Optional[str] = None
+    for k in PROXY_ENV_KEYS:
+        val = os.environ.get(k, "").strip()
+        if val:
+            env_proxy_url = val
+            break
+    env_proxy = env_proxy_url is not None
+
     wrapper_mentions_proxy = False
     if local_exists:
         try:
@@ -202,13 +270,26 @@ def inspect_proxy_launcher(home: Path, launcher: Optional[str], resolved_binary:
         except OSError:
             pass
 
-    using_local_wrapper = bool(
+    launcher_is_local = bool(
         launcher
         and local_exists
         and os.path.abspath(launcher) == os.path.abspath(str(local_launcher))
+    )
+    using_local_wrapper = bool(
+        launcher_is_local
         and resolved_binary
         and os.path.abspath(resolved_binary) != os.path.abspath(launcher)
     )
+
+    effective_proxy_url = env_proxy_url
+    if effective_proxy_url is None and proxy_env_exists and launcher_is_local:
+        file_vars = _parse_shell_env_file(proxy_env_path)
+        for k in PROXY_ENV_KEYS:
+            if file_vars.get(k):
+                effective_proxy_url = file_vars[k]
+                break
+
+    proxy_reachable = _probe_proxy_tcp_reachability(effective_proxy_url)
     return {
         "detected": bool(proxy_env_exists or env_proxy or wrapper_mentions_proxy),
         "using_local_wrapper": using_local_wrapper,
@@ -217,6 +298,8 @@ def inspect_proxy_launcher(home: Path, launcher: Optional[str], resolved_binary:
         "proxy_env_path": str(proxy_env_path),
         "proxy_env_exists": proxy_env_exists,
         "env_proxy_configured": env_proxy,
+        "proxy_url": effective_proxy_url,
+        "proxy_reachable": proxy_reachable,
     }
 
 
@@ -527,25 +610,22 @@ def render_output_body(body: str, last_msg_path: Path, max_inline_bytes: int) ->
 
 
 def read_prompt_input(args: argparse.Namespace, home: Path) -> str:
-    prompt_str = getattr(args, "prompt", None)
     prompt_file = getattr(args, "prompt_file", None)
     stdin_marker = getattr(args, "stdin_marker", None)
 
     if stdin_marker is not None and stdin_marker != "-":
         raise ValueError(
-            f"Unexpected positional prompt {stdin_marker!r}. Pass prompt via stdin ('-'), --prompt-file, or --prompt."
+            f"Unexpected positional prompt {stdin_marker!r}. Pass prompt via stdin ('-') or --prompt-file."
         )
 
-    if prompt_str is not None and prompt_str != "-":
-        text = prompt_str
-    elif prompt_file is not None and prompt_file != "-":
+    if prompt_file is not None and prompt_file != "-":
         p = expand_path(prompt_file, home)
         if not p.is_file():
             raise ValueError(f"--prompt-file does not exist or is not a file: {prompt_file}")
         text = p.read_text(encoding="utf-8")
     else:
-        if sys.stdin.isatty() and stdin_marker != "-" and prompt_str != "-" and prompt_file != "-":
-            raise ValueError("No prompt provided. Pipe prompt via stdin or pass --prompt-file / --prompt.")
+        if sys.stdin.isatty() and stdin_marker != "-" and prompt_file != "-":
+            raise ValueError("No prompt provided. Pipe prompt via stdin or pass --prompt-file.")
         text = sys.stdin.read()
 
     if not text or not text.strip():
@@ -554,19 +634,13 @@ def read_prompt_input(args: argparse.Namespace, home: Path) -> str:
 
 
 def read_optional_prompt_input(args: argparse.Namespace, home: Path) -> Optional[str]:
-    prompt_str = getattr(args, "prompt", None)
     prompt_file = getattr(args, "prompt_file", None)
     stdin_marker = getattr(args, "stdin_marker", None)
 
     if stdin_marker is not None and stdin_marker != "-":
         raise ValueError(
-            f"Unexpected positional prompt {stdin_marker!r}. Pass prompt via stdin ('-'), --prompt-file, or --prompt."
+            f"Unexpected positional prompt {stdin_marker!r}. Pass prompt via stdin ('-') or --prompt-file."
         )
-
-    if prompt_str is not None and prompt_str != "-":
-        if not prompt_str.strip():
-            raise ValueError("Prompt must be a non-empty string.")
-        return prompt_str
 
     if prompt_file is not None and prompt_file != "-":
         p = expand_path(prompt_file, home)
@@ -577,7 +651,7 @@ def read_optional_prompt_input(args: argparse.Namespace, home: Path) -> Optional
             raise ValueError("Prompt file must not be empty.")
         return text
 
-    if stdin_marker == "-" or prompt_str == "-" or prompt_file == "-":
+    if stdin_marker == "-" or prompt_file == "-":
         text = sys.stdin.read()
         if not text or not text.strip():
             raise ValueError("Prompt read from stdin must be a non-empty string.")
@@ -594,6 +668,37 @@ def read_optional_prompt_input(args: argparse.Namespace, home: Path) -> Optional
         return None
     text = sys.stdin.read()
     return text if (text and text.strip()) else None
+
+
+def _infer_default_adversarial_diff_desc(effective_cwd: str) -> str:
+    st_res = run_git(["status", "--porcelain"], cwd=effective_cwd)
+    if st_res.returncode != 0:
+        return (
+            "Inspect uncommitted working-tree changes (`git status --short` and `git diff HEAD`); "
+            "if the working tree is clean, inspect the latest commit on HEAD (`git show HEAD`)."
+        )
+    if st_res.stdout.strip():
+        return (
+            "Inspect uncommitted staged, unstaged, and untracked working-tree changes "
+            "(`git status --short` and `git diff HEAD`)."
+        )
+
+    head_res = run_git(["rev-parse", "--verify", "HEAD"], cwd=effective_cwd)
+    head_sha = head_res.stdout.strip() if head_res.returncode == 0 else ""
+    if head_sha:
+        for cand in ("main", "master", "origin/HEAD", "origin/main", "origin/master"):
+            ver_res = run_git(["rev-parse", "--verify", "--quiet", cand], cwd=effective_cwd)
+            if ver_res.returncode != 0:
+                continue
+            mb_res = run_git(["merge-base", cand, "HEAD"], cwd=effective_cwd)
+            if mb_res.returncode == 0:
+                mb_sha = mb_res.stdout.strip()
+                if mb_sha and mb_sha != head_sha:
+                    return (
+                        f"Inspect all committed branch changes ahead of `{cand}` "
+                        f"(`{mb_sha}..HEAD`: `git log --oneline {mb_sha}..HEAD` and `git diff {mb_sha}..HEAD`)."
+                    )
+    return "Inspect the latest commit on HEAD (`git show HEAD`)."
 
 
 def resolve_review_request(
@@ -689,10 +794,7 @@ def resolve_review_request(
         elif commit_sha:
             diff_desc = f"Inspect the changes introduced by commit `{commit_sha}` (`git show {commit_sha}`)."
         else:
-            diff_desc = (
-                "Inspect uncommitted working-tree changes (`git status --short` and `git diff HEAD`); "
-                "if the working tree is clean, inspect the latest commit on HEAD (`git show HEAD`)."
-            )
+            diff_desc = _infer_default_adversarial_diff_desc(effective_cwd)
 
         xml_parts: List[str] = [
             "<task>\n"
@@ -792,6 +894,8 @@ def handle_status(args: argparse.Namespace) -> int:
         "launcher_path": launcher,
         "launcher_exists": launcher_exists,
         "resolved_binary": resolved_binary,
+        "proxy_url": proxy_info["proxy_url"],
+        "proxy_reachable": proxy_info["proxy_reachable"],
         "proxy_launcher": proxy_info,
         "version": version_out,
         "version_exit_code": version_rc,
@@ -831,7 +935,7 @@ def resolve_target_thread_and_marker(args: argparse.Namespace) -> Tuple[Optional
             stdin_marker = "-"
         else:
             raise ValueError(
-                f"Unexpected positional arguments {pos!r}. Pass prompt via stdin ('-'), --prompt-file, or --prompt."
+                f"Unexpected positional arguments {pos!r}. Pass prompt via stdin ('-') or --prompt-file."
             )
 
     if not chosen:
@@ -868,9 +972,103 @@ def run_git(git_args: List[str], *, cwd: Optional[str] = None) -> subprocess.Com
     )
 
 
-def find_prior_thread_worktree(runs_dir: Path, target_thread: Optional[str]) -> Optional[Dict[str, Any]]:
+def resolve_git_common_dir(repo_or_wt: Path) -> Optional[Path]:
+    if not repo_or_wt.is_dir():
+        return None
+    common_res = run_git(["rev-parse", "--git-common-dir"], cwd=str(repo_or_wt))
+    if common_res.returncode != 0 or not common_res.stdout.strip():
+        return None
+    cdir = Path(common_res.stdout.strip())
+    if not cdir.is_absolute():
+        return (repo_or_wt / cdir).resolve()
+    return cdir.resolve()
+
+
+def infer_source_repo_from_worktree(wt_path: Path) -> Optional[str]:
+    cdir = resolve_git_common_dir(wt_path)
+    if cdir is not None and cdir.name == ".git":
+        return str(cdir.parent)
+    return None
+
+
+def is_managed_worktree_path(wt_raw: str, worktrees_root: Path) -> bool:
+    wt_root_resolved = worktrees_root.resolve()
+    wt_resolved = Path(wt_raw).resolve()
+    wt_abs = Path(os.path.abspath(wt_raw))
+    return (
+        wt_resolved != wt_root_resolved
+        and wt_resolved.is_relative_to(wt_root_resolved)
+        and wt_abs != wt_root_resolved
+        and wt_abs.is_relative_to(wt_root_resolved)
+    )
+
+
+def remove_managed_worktree(
+    *,
+    wt_raw: str,
+    worktrees_root: Path,
+    src_root: Optional[str],
+    wt_branch: Optional[str],
+) -> Optional[str]:
+    if not is_managed_worktree_path(wt_raw, worktrees_root):
+        return f"Refusing to remove unmanaged worktree path outside {worktrees_root}: {wt_raw}"
+
+    wt_resolved = Path(wt_raw).resolve()
+    if src_root and Path(src_root).resolve() == wt_resolved:
+        return f"Refusing to delete primary repository root {src_root!r}."
+
+    if src_root and os.path.isdir(src_root):
+        if os.path.exists(wt_raw) or os.path.islink(wt_raw):
+            rm_res = run_git(["worktree", "remove", "--force", wt_raw], cwd=src_root)
+            if rm_res.returncode != 0:
+                shutil.rmtree(wt_raw, ignore_errors=True)
+        run_git(["worktree", "prune"], cwd=src_root)
+        if wt_branch and wt_branch.startswith("codex-delegate/"):
+            run_git(["branch", "-D", wt_branch], cwd=src_root)
+    elif os.path.exists(wt_raw) or os.path.islink(wt_raw):
+        shutil.rmtree(wt_raw, ignore_errors=True)
+
+    if os.path.exists(wt_raw) or os.path.islink(wt_raw):
+        return f"Failed to remove worktree directory: {wt_raw}"
+    return None
+
+
+def _latest_run_had_worktree(runs_dir: Path) -> bool:
+    if not runs_dir.is_dir():
+        return False
+    newest: Optional[Tuple[float, str, str, Dict[str, Any]]] = None
+    try:
+        entries = list(runs_dir.iterdir())
+    except OSError:
+        return False
+    for entry in entries:
+        meta_file = entry / "meta.json"
+        if not meta_file.is_file():
+            continue
+        try:
+            mdata = json.loads(meta_file.read_text(encoding="utf-8"))
+            mtime = meta_file.stat().st_mtime
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(mdata, dict):
+            continue
+        cand = (mtime, str(mdata.get("started_at") or ""), entry.name, mdata)
+        if newest is None or cand[:3] > newest[:3]:
+            newest = cand
+    if newest is None:
+        return False
+    return bool(newest[3].get("worktree_path"))
+
+
+def find_prior_thread_worktree(
+    runs_dir: Path,
+    target_thread: Optional[str],
+    *,
+    _visited_last: bool = False,
+) -> Optional[Dict[str, Any]]:
     if not runs_dir.is_dir() or not target_thread:
         return None
+    worktrees_root = runs_dir.parent / "worktrees"
     candidates: List[Tuple[float, str, str, Dict[str, Any]]] = []
     try:
         entries = list(runs_dir.iterdir())
@@ -891,9 +1089,16 @@ def find_prior_thread_worktree(runs_dir: Path, target_thread: Optional[str]) -> 
         if target_thread != "last" and mdata.get("thread_id") != target_thread:
             continue
         wt = mdata.get("worktree_path")
-        if not (isinstance(wt, str) and wt and os.path.isdir(wt) and not mdata.get("worktree_cleaned")):
+        valid_wt = (
+            isinstance(wt, str)
+            and bool(wt)
+            and os.path.isdir(wt)
+            and not mdata.get("worktree_cleaned")
+            and is_managed_worktree_path(wt, worktrees_root)
+        )
+        if not valid_wt:
             if target_thread == "last":
-                # Still record newest overall run so we only reuse if the latest run had a worktree
+                # Still record newest overall run so we only reuse if the latest thread has a live worktree
                 candidates.append((mtime, str(mdata.get("started_at") or ""), entry.name, mdata))
             continue
         candidates.append((mtime, str(mdata.get("started_at") or ""), entry.name, mdata))
@@ -903,9 +1108,67 @@ def find_prior_thread_worktree(runs_dir: Path, target_thread: Optional[str]) -> 
     candidates.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
     chosen = candidates[0][3]
     wt = chosen.get("worktree_path")
-    if isinstance(wt, str) and wt and os.path.isdir(wt) and not chosen.get("worktree_cleaned"):
+    if (
+        isinstance(wt, str)
+        and wt
+        and os.path.isdir(wt)
+        and not chosen.get("worktree_cleaned")
+        and is_managed_worktree_path(wt, worktrees_root)
+    ):
         return chosen
+    if target_thread == "last" and not _visited_last:
+        newest_tid = chosen.get("thread_id")
+        if isinstance(newest_tid, str) and newest_tid and newest_tid != "last":
+            return find_prior_thread_worktree(runs_dir, newest_tid, _visited_last=True)
     return None
+
+
+def _build_reused_worktree_workspace(
+    prior: Dict[str, Any],
+    *,
+    sandbox_mode: str,
+    write_mode: Optional[str],
+    cwd_arg: Optional[str],
+    target_cwd: str,
+) -> Dict[str, Any]:
+    wt_root = Path(prior["worktree_path"]).resolve()
+    src_raw = prior.get("source_repo_root")
+    src_path = Path(src_raw).resolve() if isinstance(src_raw, str) and src_raw else None
+    wt_branch = prior.get("worktree_branch") if isinstance(prior.get("worktree_branch"), str) else None
+    if cwd_arg is not None:
+        req_cwd = Path(target_cwd).resolve()
+        if req_cwd.is_relative_to(wt_root):
+            mapped = req_cwd
+        elif src_path is not None and req_cwd.is_relative_to(src_path):
+            mapped = wt_root / req_cwd.relative_to(src_path)
+        else:
+            mapped = wt_root
+    else:
+        prior_cwd = prior.get("cwd")
+        if (
+            isinstance(prior_cwd, str)
+            and prior_cwd
+            and os.path.isdir(prior_cwd)
+            and Path(prior_cwd).resolve().is_relative_to(wt_root)
+        ):
+            mapped = Path(prior_cwd).resolve()
+        elif src_path is not None and Path(target_cwd).resolve().is_relative_to(src_path):
+            mapped = wt_root / Path(target_cwd).resolve().relative_to(src_path)
+        else:
+            mapped = wt_root
+    if not mapped.is_dir():
+        mapped = wt_root
+    return {
+        "sandbox_mode": sandbox_mode,
+        "write_mode": write_mode,
+        "effective_cwd": str(mapped),
+        "pass_cd": True,
+        "worktree_path": str(wt_root),
+        "worktree_branch": wt_branch,
+        "source_repo_root": str(src_path) if src_path else None,
+        "worktree_reused": True,
+        "auto_skip_git": False,
+    }
 
 
 def prepare_workspace_and_sandbox(
@@ -920,16 +1183,25 @@ def prepare_workspace_and_sandbox(
 ) -> Dict[str, Any]:
     want_write = bool(getattr(args, "write", False))
     in_place = bool(getattr(args, "in_place", False))
-    wt_override = getattr(args, "worktree_path", None)
     new_worktree = bool(getattr(args, "new_worktree", False))
 
     if not want_write:
         if in_place:
             raise ValueError("`--in-place` requires `--write`.")
-        if wt_override:
-            raise ValueError("`--worktree-path` requires `--write`.")
         if new_worktree:
             raise ValueError("`--new-worktree` requires `--write`.")
+        if getattr(args, "add_dirs", None):
+            raise ValueError("`--add-dir` grants writable directory access and requires `--write`.")
+        if args.subcommand == "reply":
+            prior_ro = find_prior_thread_worktree(cache_root / "runs", target_thread)
+            if prior_ro is not None:
+                return _build_reused_worktree_workspace(
+                    prior_ro,
+                    sandbox_mode="read-only",
+                    write_mode=None,
+                    cwd_arg=cwd_arg,
+                    target_cwd=target_cwd,
+                )
         return {
             "sandbox_mode": "read-only",
             "write_mode": None,
@@ -943,8 +1215,8 @@ def prepare_workspace_and_sandbox(
         }
 
     if in_place:
-        if wt_override or new_worktree:
-            raise ValueError("Cannot combine `--in-place` with `--worktree-path` or `--new-worktree`.")
+        if new_worktree:
+            raise ValueError("Cannot combine `--in-place` with `--new-worktree`.")
         git_chk = run_git(["rev-parse", "--is-inside-work-tree"], cwd=target_cwd)
         inside_git = git_chk.returncode == 0 and git_chk.stdout.strip() == "true"
         return {
@@ -959,87 +1231,16 @@ def prepare_workspace_and_sandbox(
             "auto_skip_git": not inside_git,
         }
 
-    if wt_override:
-        if new_worktree:
-            raise ValueError("Cannot combine `--worktree-path` and `--new-worktree`.")
-        wt_dir = expand_path(wt_override, home)
-        if not wt_dir.is_dir():
-            raise ValueError(f"--worktree-path does not exist or is not a directory: {wt_override}")
-        top_res = run_git(["rev-parse", "--show-toplevel"], cwd=str(wt_dir))
-        if top_res.returncode != 0:
-            raise ValueError(f"--worktree-path is not inside a Git worktree: {wt_override}")
-        wt_root = Path(top_res.stdout.strip()).resolve()
-        branch_res = run_git(["symbolic-ref", "--quiet", "--short", "HEAD"], cwd=str(wt_root))
-        wt_branch = branch_res.stdout.strip() if branch_res.returncode == 0 else None
-        src_root: Optional[str] = None
-        common_res = run_git(["rev-parse", "--git-common-dir"], cwd=str(wt_root))
-        if common_res.returncode == 0 and common_res.stdout.strip():
-            cdir = Path(common_res.stdout.strip())
-            if not cdir.is_absolute():
-                cdir = (wt_root / cdir).resolve()
-            else:
-                cdir = cdir.resolve()
-            if cdir.name == ".git":
-                src_root = str(cdir.parent)
-        mapped_cwd = wt_dir.resolve()
-        if cwd_arg is not None and src_root:
-            req_cwd = Path(target_cwd).resolve()
-            src_path = Path(src_root).resolve()
-            if req_cwd.is_relative_to(src_path):
-                cand = wt_root / req_cwd.relative_to(src_path)
-                if cand.is_dir():
-                    mapped_cwd = cand
-        return {
-            "sandbox_mode": "workspace-write",
-            "write_mode": "worktree",
-            "effective_cwd": str(mapped_cwd),
-            "pass_cd": True,
-            "worktree_path": str(wt_root),
-            "worktree_branch": wt_branch,
-            "source_repo_root": src_root,
-            "worktree_reused": True,
-            "auto_skip_git": False,
-        }
-
-    if args.subcommand in ("reply", "fork") and not new_worktree:
+    if args.subcommand == "reply" and not new_worktree:
         prior = find_prior_thread_worktree(cache_root / "runs", target_thread)
         if prior is not None:
-            wt_root = Path(prior["worktree_path"]).resolve()
-            src_raw = prior.get("source_repo_root")
-            src_path = Path(src_raw).resolve() if isinstance(src_raw, str) and src_raw else None
-            wt_branch = prior.get("worktree_branch") if isinstance(prior.get("worktree_branch"), str) else None
-            if cwd_arg is not None:
-                req_cwd = Path(target_cwd).resolve()
-                if req_cwd.is_relative_to(wt_root):
-                    mapped = req_cwd
-                elif src_path is not None and req_cwd.is_relative_to(src_path):
-                    mapped = wt_root / req_cwd.relative_to(src_path)
-                else:
-                    mapped = wt_root
-            else:
-                prior_cwd = prior.get("cwd")
-                if (
-                    isinstance(prior_cwd, str)
-                    and prior_cwd
-                    and os.path.isdir(prior_cwd)
-                    and Path(prior_cwd).resolve().is_relative_to(wt_root)
-                ):
-                    mapped = Path(prior_cwd).resolve()
-                else:
-                    mapped = wt_root
-            if not mapped.is_dir():
-                mapped = wt_root
-            return {
-                "sandbox_mode": "workspace-write",
-                "write_mode": "worktree",
-                "effective_cwd": str(mapped),
-                "pass_cd": True,
-                "worktree_path": str(wt_root),
-                "worktree_branch": wt_branch,
-                "source_repo_root": str(src_path) if src_path else None,
-                "worktree_reused": True,
-                "auto_skip_git": False,
-            }
+            return _build_reused_worktree_workspace(
+                prior,
+                sandbox_mode="workspace-write",
+                write_mode="worktree",
+                cwd_arg=cwd_arg,
+                target_cwd=target_cwd,
+            )
 
     top_res = run_git(["rev-parse", "--show-toplevel"], cwd=target_cwd)
     if top_res.returncode != 0:
@@ -1082,6 +1283,136 @@ def prepare_workspace_and_sandbox(
     }
 
 
+FORBIDDEN_CONFIG_KEYS = {"sandbox_mode", "sandbox_permissions", "approval_policy"}
+
+
+def _is_forbidden_config_segment(seg: str) -> bool:
+    norm = seg.strip().lower()
+    return norm in FORBIDDEN_CONFIG_KEYS or norm.startswith("dangerously_bypass")
+
+
+def _split_toml_key_and_value(raw: str) -> Tuple[List[str], str]:
+    quote: Optional[str] = None
+    escaped = False
+    eq_idx = -1
+    for idx, ch in enumerate(raw):
+        if escaped:
+            escaped = False
+            continue
+        if quote is not None:
+            if quote == '"' and ch == "\\":
+                escaped = True
+            elif ch == quote:
+                quote = None
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+        elif ch == "=":
+            eq_idx = idx
+            break
+
+    if quote is not None or eq_idx == -1:
+        raise ValueError(f"Invalid -c/--config override (expected key=value): {raw!r}")
+
+    lhs = raw[:eq_idx].strip()
+    rhs = raw[eq_idx + 1 :].strip()
+    if not lhs:
+        raise ValueError(f"Invalid -c/--config override with empty key: {raw!r}")
+
+    segments: List[str] = []
+    buf: List[str] = []
+    q: Optional[str] = None
+    esc = False
+    for ch in lhs:
+        if esc:
+            buf.append(ch)
+            esc = False
+            continue
+        if q is not None:
+            if q == '"' and ch == "\\":
+                esc = True
+            elif ch == q:
+                q = None
+            else:
+                buf.append(ch)
+            continue
+        if ch in ('"', "'"):
+            q = ch
+        elif ch == ".":
+            seg = "".join(buf).strip()
+            if not seg:
+                raise ValueError(f"Invalid dotted key in -c/--config override: {raw!r}")
+            segments.append(seg)
+            buf = []
+        else:
+            buf.append(ch)
+
+    last_seg = "".join(buf).strip()
+    if not last_seg:
+        raise ValueError(f"Invalid dotted key in -c/--config override: {raw!r}")
+    segments.append(last_seg)
+    return segments, rhs
+
+
+def _extract_inline_table_keys(rhs: str) -> List[str]:
+    found: List[str] = []
+    if not rhs.startswith("{"):
+        return found
+    # Strip string literals first so string values inside inline tables do not false-positive
+    stripped_chars: List[str] = []
+    quote: Optional[str] = None
+    escaped = False
+    token_buf: List[str] = []
+    in_key_quote = False
+    for ch in rhs:
+        if escaped:
+            if in_key_quote:
+                token_buf.append(ch)
+            escaped = False
+            continue
+        if quote is not None:
+            if quote == '"' and ch == "\\":
+                escaped = True
+            elif ch == quote:
+                if in_key_quote:
+                    stripped_chars.append("".join(token_buf))
+                    token_buf = []
+                    in_key_quote = False
+                quote = None
+            elif in_key_quote:
+                token_buf.append(ch)
+            continue
+        if ch in ('"', "'"):
+            # Treat quoted token right after '{' or ',' or '.' as a potential key segment
+            prev_non_space = ""
+            for prev_ch in reversed(stripped_chars):
+                if not prev_ch.isspace():
+                    prev_non_space = prev_ch[-1]
+                    break
+            in_key_quote = prev_non_space in ("{", ",", ".")
+            quote = ch
+            if not in_key_quote:
+                stripped_chars.append('""')
+        else:
+            stripped_chars.append(ch)
+
+    sanitized = "".join(stripped_chars)
+    for m in re.finditer(r"(?:[{,]\s*)([A-Za-z0-9_./:-]+)\s*=", sanitized):
+        for part in m.group(1).split("."):
+            if part.strip():
+                found.append(part.strip())
+    return found
+
+
+def validate_config_override(item: str) -> None:
+    segments, rhs = _split_toml_key_and_value(item)
+    for seg in [*segments, *_extract_inline_table_keys(rhs)]:
+        if _is_forbidden_config_segment(seg):
+            raise ValueError(
+                f"Overriding `{seg}` via -c/--config is forbidden; sandboxing and approval policy are enforced by codex_run.py."
+            )
+
+
 def build_exec_command(
     launcher: str,
     args: argparse.Namespace,
@@ -1093,6 +1424,7 @@ def build_exec_command(
     target_thread: Optional[str],
     sandbox_mode: str = "read-only",
     auto_skip_git: bool = False,
+    resume_all: bool = False,
     review_args: Optional[List[str]] = None,
 ) -> List[str]:
     sub = args.subcommand
@@ -1100,6 +1432,8 @@ def build_exec_command(
     if pass_cd or sub in ("review", "adversarial-review"):
         cmd.extend(["-C", effective_cwd])
 
+    if getattr(args, "add_dirs", None) and sandbox_mode != "workspace-write":
+        raise ValueError("`--add-dir` grants writable directory access and requires `--write`.")
     for raw_dir in getattr(args, "add_dirs", None) or []:
         d_path = expand_path(raw_dir, home)
         if not d_path.is_dir():
@@ -1150,21 +1484,15 @@ def build_exec_command(
         cmd.append("--skip-git-repo-check")
 
     for item in getattr(args, "config_overrides", None) or []:
-        if "=" not in item:
-            raise ValueError(f"Invalid -c/--config override (expected key=value): {item!r}")
-        cfg_key = item.split("=", 1)[0].strip()
-        if not cfg_key:
-            raise ValueError(f"Invalid -c/--config override with empty key: {item!r}")
-        if cfg_key == "sandbox_mode" or cfg_key.startswith("sandbox_mode."):
-            raise ValueError(
-                "Overriding `sandbox_mode` via -c/--config is forbidden; sandboxing is enforced by codex_run.py."
-            )
+        validate_config_override(item)
         cmd.extend(["-c", item])
 
     if sub in ("reply", "fork"):
         cmd.extend(["-c", f'sandbox_mode="{sandbox_mode}"'])
         assert target_thread is not None
         if sub == "reply" and target_thread == "last":
+            if resume_all:
+                cmd.append("--all")
             cmd.append("--last")
         else:
             cmd.append(target_thread)
@@ -1214,7 +1542,12 @@ def is_pgid_alive(pgid: int) -> bool:
         return True
 
 
-def terminate_pgid_by_id(pgid: Optional[int], pid: Optional[int]) -> None:
+def terminate_pgid_by_id(
+    pgid: Optional[int],
+    pid: Optional[int],
+    *,
+    proc: Optional[subprocess.Popen] = None,
+) -> None:
     target_pgid = pgid if isinstance(pgid, int) and pgid > 0 else (pid if isinstance(pid, int) and pid > 0 else None)
     if target_pgid is not None:
         try:
@@ -1228,6 +1561,8 @@ def terminate_pgid_by_id(pgid: Optional[int], pid: Optional[int]) -> None:
 
         deadline = time.monotonic() + 1.5
         while time.monotonic() < deadline:
+            if proc is not None:
+                proc.poll()
             if not is_pgid_alive(target_pgid):
                 return
             time.sleep(0.05)
@@ -1243,13 +1578,15 @@ def terminate_pgid_by_id(pgid: Optional[int], pid: Optional[int]) -> None:
 
         kill_deadline = time.monotonic() + 1.0
         while time.monotonic() < kill_deadline:
+            if proc is not None:
+                proc.poll()
             if not is_pgid_alive(target_pgid):
                 return
             time.sleep(0.05)
 
 
 def terminate_process_group(proc: subprocess.Popen) -> None:
-    terminate_pgid_by_id(proc.pid, proc.pid)
+    terminate_pgid_by_id(proc.pid, proc.pid, proc=proc)
     if proc.poll() is None:
         try:
             proc.wait(timeout=1.0)
@@ -1264,16 +1601,12 @@ def rollback_created_worktree(ws: Dict[str, Any], worktrees_root: Path) -> None:
     src_root = ws.get("source_repo_root")
     wt_branch = ws.get("worktree_branch")
     if isinstance(wt_raw, str) and wt_raw:
-        if isinstance(src_root, str) and src_root and os.path.isdir(src_root):
-            if os.path.exists(wt_raw):
-                rm_res = run_git(["worktree", "remove", "--force", wt_raw], cwd=src_root)
-                if rm_res.returncode != 0 and Path(wt_raw).resolve().is_relative_to(worktrees_root.resolve()):
-                    shutil.rmtree(wt_raw, ignore_errors=True)
-            run_git(["worktree", "prune"], cwd=src_root)
-            if isinstance(wt_branch, str) and wt_branch.startswith("codex-delegate/"):
-                run_git(["branch", "-D", wt_branch], cwd=src_root)
-        elif os.path.exists(wt_raw) and Path(wt_raw).resolve().is_relative_to(worktrees_root.resolve()):
-            shutil.rmtree(wt_raw, ignore_errors=True)
+        remove_managed_worktree(
+            wt_raw=wt_raw,
+            worktrees_root=worktrees_root,
+            src_root=src_root if isinstance(src_root, str) else None,
+            wt_branch=wt_branch if isinstance(wt_branch, str) else None,
+        )
 
 
 def execute_codex_run(args: argparse.Namespace) -> int:
@@ -1366,6 +1699,10 @@ def execute_codex_run(args: argparse.Namespace) -> int:
             target_thread=target_thread,
             sandbox_mode=sandbox_mode,
             auto_skip_git=ws["auto_skip_git"],
+            resume_all=bool(
+                ws.get("worktree_path")
+                or (args.subcommand == "reply" and target_thread == "last" and _latest_run_had_worktree(cache_root / "runs"))
+            ),
             review_args=review_req["review_args"] if review_req is not None else None,
         )
     except ValueError as exc:
@@ -1400,6 +1737,7 @@ def execute_codex_run(args: argparse.Namespace) -> int:
         "status": "running",
         "thread_id": target_thread if (args.subcommand == "reply" and target_thread != "last") else None,
         "parent_thread_id": target_thread,
+        "fresh": bool(getattr(args, "fresh", False)),
         "fresh_thread": True if args.subcommand in ("start", "review", "adversarial-review") else False,
         "spec_path": review_req["spec_path"] if review_req is not None else None,
         "sandbox_mode": sandbox_mode,
@@ -1411,7 +1749,7 @@ def execute_codex_run(args: argparse.Namespace) -> int:
         "worktree_path": ws["worktree_path"],
         "worktree_branch": ws["worktree_branch"],
         "worktree_reused": ws["worktree_reused"],
-        "worktree_cleaned": False if ws["write_mode"] == "worktree" else None,
+        "worktree_cleaned": False if ws["worktree_path"] else None,
         "launcher_path": launcher,
         "command": cmd,
         "runner_pid": os.getpid(),
@@ -1431,99 +1769,145 @@ def execute_codex_run(args: argparse.Namespace) -> int:
     }
     write_json_atomic(meta_path, meta)
 
-    try:
-        proc = subprocess.Popen(
-            cmd,
-            cwd=effective_cwd,
-            env=env,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            start_new_session=True,
-        )
-    except OSError as exc:
-        meta["status"] = "failed"
-        meta["finished_at"] = utc_now_iso()
-        meta["errors"] = [f"Failed to launch Codex CLI: {exc}"]
-        last_msg_path.write_text("", encoding="utf-8")
-        write_json_atomic(meta_path, meta)
-        sys.stderr.write(f"Error: Failed to launch Codex CLI: {exc}\n")
-        return 127
-
-    meta["pid"] = proc.pid
-    meta["pgid"] = proc.pid
-    write_json_atomic(meta_path, meta)
-
-    stdout_chunks: List[str] = []
-    stderr_chunks: List[str] = []
-
-    def feed_stdin() -> None:
-        assert proc.stdin is not None
-        try:
-            if stdin_payload:
-                proc.stdin.write(stdin_payload)
-        except OSError:
-            pass
-        finally:
-            try:
-                proc.stdin.close()
-            except OSError:
-                pass
-
-    def drain_stdout() -> None:
-        assert proc.stdout is not None
-        with events_path.open("w", encoding="utf-8") as ef:
-            for line in proc.stdout:
-                stdout_chunks.append(line)
-                ef.write(line)
-                ef.flush()
-
-    def drain_stderr() -> None:
-        assert proc.stderr is not None
-        with stderr_path.open("w", encoding="utf-8") as sf:
-            for line in proc.stderr:
-                clean = strip_ansi(line)
-                stderr_chunks.append(clean)
-                sf.write(clean)
-                sf.flush()
-
-    t_in = threading.Thread(target=feed_stdin, daemon=True)
-    t_out = threading.Thread(target=drain_stdout, daemon=True)
-    t_err = threading.Thread(target=drain_stderr, daemon=True)
-    t_in.start()
-    t_out.start()
-    t_err.start()
-
-    timed_out = False
-    cancelled_by_signal: Optional[int] = None
+    _cancelled = threading.Event()
+    proc_holder: Dict[str, Any] = {"proc": None, "signum": None}
 
     def _on_signal(signum: int, _frame: Any) -> None:
-        nonlocal cancelled_by_signal
-        if cancelled_by_signal is not None:
-            return
-        cancelled_by_signal = signum
-        terminate_process_group(proc)
+        if proc_holder["signum"] is None:
+            proc_holder["signum"] = signum
+        _cancelled.set()
+        p = proc_holder["proc"]
+        if p is not None and p.pid > 0:
+            try:
+                os.killpg(p.pid, signal.SIGTERM)
+            except OSError:
+                try:
+                    os.kill(p.pid, signal.SIGTERM)
+                except OSError:
+                    pass
+
+    timed_out = False
+    stdout_chunks: List[str] = []
+    stderr_chunks: List[str] = []
+    t_in: Optional[threading.Thread] = None
+    t_out: Optional[threading.Thread] = None
+    t_err: Optional[threading.Thread] = None
 
     prev_sigint = signal.getsignal(signal.SIGINT)
     prev_sigterm = signal.getsignal(signal.SIGTERM)
     signal.signal(signal.SIGINT, _on_signal)
     signal.signal(signal.SIGTERM, _on_signal)
     try:
+        if _cancelled.is_set():
+            sig = int(proc_holder["signum"] or signal.SIGTERM)
+            meta["status"] = "cancelled"
+            meta["exit_code"] = 128 + sig
+            meta["finished_at"] = utc_now_iso()
+            meta["duration_seconds"] = round(time.monotonic() - started_wall, 3)
+            meta["errors"] = [f"Terminated by signal {sig}."]
+            last_msg_path.write_text("", encoding="utf-8")
+            write_json_atomic(meta_path, meta)
+            return 128 + sig
+
         try:
-            proc.wait(timeout=timeout_seconds)
-        except subprocess.TimeoutExpired:
-            timed_out = True
+            proc = subprocess.Popen(
+                cmd,
+                cwd=effective_cwd,
+                env=env,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                start_new_session=True,
+            )
+            proc_holder["proc"] = proc
+        except OSError as exc:
+            meta["status"] = "failed"
+            meta["finished_at"] = utc_now_iso()
+            meta["errors"] = [f"Failed to launch Codex CLI: {exc}"]
+            last_msg_path.write_text("", encoding="utf-8")
+            write_json_atomic(meta_path, meta)
+            sys.stderr.write(f"Error: Failed to launch Codex CLI: {exc}\n")
+            return 127
+
+        meta["pid"] = proc.pid
+        meta["pgid"] = proc.pid
+        write_json_atomic(meta_path, meta)
+
+        def feed_stdin() -> None:
+            assert proc.stdin is not None
+            try:
+                if stdin_payload:
+                    proc.stdin.write(stdin_payload)
+            except OSError:
+                pass
+            finally:
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+
+        def drain_stdout() -> None:
+            assert proc.stdout is not None
+            with events_path.open("w", encoding="utf-8") as ef:
+                for line in proc.stdout:
+                    stdout_chunks.append(line)
+                    ef.write(line)
+                    ef.flush()
+
+        def drain_stderr() -> None:
+            assert proc.stderr is not None
+            with stderr_path.open("w", encoding="utf-8") as sf:
+                for line in proc.stderr:
+                    clean = strip_ansi(line)
+                    stderr_chunks.append(clean)
+                    sf.write(clean)
+                    sf.flush()
+
+        t_in = threading.Thread(target=feed_stdin, daemon=True)
+        t_out = threading.Thread(target=drain_stdout, daemon=True)
+        t_err = threading.Thread(target=drain_stderr, daemon=True)
+        t_in.start()
+        t_out.start()
+        t_err.start()
+
+        deadline = (time.monotonic() + timeout_seconds) if timeout_seconds is not None else None
+        while True:
+            if _cancelled.is_set():
+                terminate_process_group(proc)
+                break
+            if proc.poll() is not None:
+                break
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    timed_out = True
+                    terminate_process_group(proc)
+                    break
+                wait_slice = min(0.1, remaining)
+            else:
+                wait_slice = 0.1
+            try:
+                proc.wait(timeout=wait_slice)
+                break
+            except subprocess.TimeoutExpired:
+                continue
+
+        if _cancelled.is_set():
             terminate_process_group(proc)
     finally:
         signal.signal(signal.SIGINT, prev_sigint)
         signal.signal(signal.SIGTERM, prev_sigterm)
 
-    t_in.join(timeout=2)
-    t_out.join(timeout=2)
-    t_err.join(timeout=2)
+    cancelled_by_signal: Optional[int] = proc_holder["signum"]
+    if t_in is not None:
+        t_in.join(timeout=2)
+    if t_out is not None:
+        t_out.join(timeout=2)
+    if t_err is not None:
+        t_err.join(timeout=2)
 
     raw_events = "".join(stdout_chunks)
     clean_stderr = "".join(stderr_chunks).strip()
@@ -1622,22 +2006,6 @@ def is_meta_run_active(mdata: Dict[str, Any]) -> bool:
     if pid is None and isinstance(runner_pid, int) and is_pid_alive(runner_pid):
         return True
     return False
-
-
-def infer_source_repo_from_worktree(wt_path: Path) -> Optional[str]:
-    if not wt_path.is_dir():
-        return None
-    common_res = run_git(["rev-parse", "--git-common-dir"], cwd=str(wt_path))
-    if common_res.returncode != 0 or not common_res.stdout.strip():
-        return None
-    cdir = Path(common_res.stdout.strip())
-    if not cdir.is_absolute():
-        cdir = (wt_path / cdir).resolve()
-    else:
-        cdir = cdir.resolve()
-    if cdir.name == ".git":
-        return str(cdir.parent)
-    return None
 
 
 def handle_cancel(args: argparse.Namespace) -> int:
@@ -1895,28 +2263,15 @@ def handle_cleanup(args: argparse.Namespace) -> int:
         if not wt_branch and fallback_wt.name == rid:
             wt_branch = f"codex-delegate/{rid}"
 
-        if src_root and Path(src_root).resolve() == Path(wt_raw).resolve():
-            msg = f"Refusing to delete primary repository root {src_root!r}."
-            errors.append(msg)
-            sys.stderr.write(f"Error: {msg}\n")
-            continue
-
-        wt_under_cache = Path(wt_raw).resolve().is_relative_to(worktrees_root.resolve())
-        if src_root and os.path.isdir(src_root):
-            if os.path.exists(wt_raw):
-                rm_res = run_git(["worktree", "remove", "--force", wt_raw], cwd=src_root)
-                if rm_res.returncode != 0 and wt_under_cache:
-                    shutil.rmtree(wt_raw, ignore_errors=True)
-            run_git(["worktree", "prune"], cwd=src_root)
-            if wt_branch and wt_branch.startswith("codex-delegate/"):
-                run_git(["branch", "-D", wt_branch], cwd=src_root)
-        elif os.path.exists(wt_raw) and wt_under_cache:
-            shutil.rmtree(wt_raw, ignore_errors=True)
-
-        if os.path.exists(wt_raw):
-            msg = f"Failed to remove worktree directory: {wt_raw}"
-            errors.append(msg)
-            sys.stderr.write(f"Error: {msg}\n")
+        rm_err = remove_managed_worktree(
+            wt_raw=wt_raw,
+            worktrees_root=worktrees_root,
+            src_root=src_root,
+            wt_branch=wt_branch,
+        )
+        if rm_err is not None:
+            errors.append(rm_err)
+            sys.stderr.write(f"Error: {rm_err}\n")
             continue
 
         processed_wt_paths.add(wt_resolved_str)
@@ -1945,11 +2300,15 @@ def handle_cleanup(args: argparse.Namespace) -> int:
 
 
 def add_execution_arguments(sub: argparse.ArgumentParser) -> None:
-    prompt_group = sub.add_mutually_exclusive_group()
-    prompt_group.add_argument("--prompt-file", help="Read prompt text from UTF-8 file (or '-' for stdin).")
-    prompt_group.add_argument("--prompt", help="Inline prompt text (or '-' for stdin).")
+    sub.add_argument("--prompt-file", help="Read prompt text from UTF-8 file (or '-' for stdin).")
     sub.add_argument("--cwd", "-C", help="Working directory for the Codex run.")
-    sub.add_argument("--add-dir", dest="add_dirs", action="append", default=[], help="Additional directory path.")
+    sub.add_argument(
+        "--add-dir",
+        dest="add_dirs",
+        action="append",
+        default=[],
+        help="Additional writable directory path (requires --write).",
+    )
     sub.add_argument("--model", "-m", help="Override Codex model name.")
     sub.add_argument("--reasoning-effort", help="Override model reasoning effort (low, medium, high, xhigh).")
     sub.add_argument("--image", "-i", dest="images", action="append", default=[], help="Attach image file(s).")
@@ -1960,7 +2319,7 @@ def add_execution_arguments(sub: argparse.ArgumentParser) -> None:
         dest="config_overrides",
         action="append",
         default=[],
-        help="Codex config override key=value (repeatable; sandbox_mode is disallowed).",
+        help="Codex config override key=value (repeatable; sandbox/approval overrides are disallowed).",
     )
     sub.add_argument("--timeout", type=float, default=None, help="Optional timeout in seconds (default: unbounded).")
 
@@ -1977,13 +2336,9 @@ def add_write_arguments(sub: argparse.ArgumentParser) -> None:
         help="With --write, mutate the target working directory directly instead of creating a Git worktree.",
     )
     sub.add_argument(
-        "--worktree-path",
-        help="With --write, reuse an existing delegated Git worktree path.",
-    )
-    sub.add_argument(
         "--new-worktree",
         action="store_true",
-        help="With --write on reply/fork, create a fresh Git worktree instead of reusing the thread's worktree.",
+        help="With --write on reply, create a fresh Git worktree instead of reusing the thread's worktree.",
     )
 
 
@@ -2076,11 +2431,6 @@ def build_parser() -> argparse.ArgumentParser:
     review_parser.add_argument("--commit", help="Review changes introduced by a commit SHA.")
     review_parser.add_argument("--title", help="Optional commit/PR title to display in the review summary.")
     review_parser.add_argument(
-        "--fresh",
-        action="store_true",
-        help="Explicitly confirm running in a fresh read-only Codex Thread.",
-    )
-    review_parser.add_argument(
         "stdin_marker",
         nargs="?",
         default=None,
@@ -2124,7 +2474,6 @@ def build_parser() -> argparse.ArgumentParser:
     )
     cancel_parser.add_argument("--run-id", dest="run_id_opt", help="Specific active run_id to cancel.")
     cancel_parser.add_argument("--all", action="store_true", help="Cancel all actively running Codex runs.")
-    cancel_parser.add_argument("--json", action="store_true", help="Emit JSON output (default).")
     cancel_parser.add_argument("run_ids", nargs="*", help="One or more active <run_id> values to cancel.")
 
     cleanup_parser = subparsers.add_parser(
@@ -2135,7 +2484,6 @@ def build_parser() -> argparse.ArgumentParser:
     cleanup_parser.add_argument("--run-id", dest="run_id_opt", help="Specific run_id worktree to clean up.")
     cleanup_parser.add_argument("--all", action="store_true", help="Clean up all inactive delegated worktrees.")
     cleanup_parser.add_argument("--force", action="store_true", help="Force removal even if run is marked active.")
-    cleanup_parser.add_argument("--json", action="store_true", help="Emit JSON output (default).")
     cleanup_parser.add_argument("run_ids", nargs="*", help="One or more <run_id> values to clean up.")
     return parser
 

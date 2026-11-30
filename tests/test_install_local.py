@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -318,6 +319,147 @@ def test_installer_and_bilingual_readmes_are_complete_and_free_of_personal_paths
     for token in shared_required_tokens:
         assert token in en_text, f"Missing {token!r} in README.md"
         assert token in zh_text, f"Missing {token!r} in README.zh-CN.md"
+
+    for doc_name, doc_text in (("README.md", en_text), ("README.zh-CN.md", zh_text)):
+        assert not re.search(r"--prompt(?!-file)\b", doc_text), (
+            f"{doc_name} must not reference removed inline --prompt option"
+        )
+        assert "--worktree" not in doc_text, f"{doc_name} must use --write instead of --worktree typo"
+
+
+def test_self_wipe_guard_refuses_install_and_uninstall_when_plugin_dir_overlaps_repo(
+    tmp_path: Path,
+) -> None:
+    import shutil
+
+    # Create a standalone checkout directly at $GEMINI_CONFIG_DIR/plugins/codex-delegate
+    real_gemini_dir = tmp_path / "real_gemini_config"
+    direct_repo = real_gemini_dir / "plugins" / "codex-delegate"
+    direct_repo.mkdir(parents=True)
+    for item in ("plugin.json", "README.md", "assets", "rules", "skills", "scripts"):
+        src = REPO_ROOT / item
+        dst = direct_repo / item
+        if src.is_dir():
+            shutil.copytree(src, dst)
+        else:
+            shutil.copy2(src, dst)
+    (direct_repo / ".git").mkdir()
+    (direct_repo / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    (direct_repo / "tests").mkdir()
+    (direct_repo / "tests" / "keep_test.py").write_text("KEEP = True\n", encoding="utf-8")
+
+    # Access GEMINI_CONFIG_DIR through a symlinked path to verify canonical (`pwd -P`) path comparison
+    symlink_gemini_dir = tmp_path / "symlink_gemini_config"
+    symlink_gemini_dir.symlink_to(real_gemini_dir)
+
+    direct_script = direct_repo / "scripts" / "install_local.sh"
+    env_same = {
+        "HOME": str(tmp_path / "home"),
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "GEMINI_CONFIG_DIR": str(symlink_gemini_dir),
+        "CODEX_DELEGATE_CACHE_DIR": str(tmp_path / "cache"),
+    }
+    (tmp_path / "home").mkdir()
+
+    # 1. Both `install` and `uninstall` must fail non-zero and preserve .git, scripts, and tests
+    res_inst = subprocess.run([str(direct_script), "install"], env=env_same, text=True, capture_output=True, timeout=15)
+    assert res_inst.returncode != 0
+    assert (direct_repo / ".git" / "HEAD").is_file(), "install must never wipe .git when PLUGIN_DIR == REPO_ROOT"
+    assert (direct_repo / "scripts" / "install_local.sh").is_file()
+    assert (direct_repo / "tests" / "keep_test.py").is_file()
+
+    res_uninst = subprocess.run(
+        [str(direct_script), "uninstall"], env=env_same, text=True, capture_output=True, timeout=15
+    )
+    assert res_uninst.returncode != 0
+    assert (direct_repo / ".git" / "HEAD").is_file(), "uninstall must never wipe repo when PLUGIN_DIR == REPO_ROOT"
+    assert (direct_repo / "scripts" / "install_local.sh").is_file()
+    assert (direct_repo / "tests" / "keep_test.py").is_file()
+
+    # 2. Also refuse when PLUGIN_DIR lies nested inside REPO_ROOT (even before subdirectories exist)
+    nested_gemini_dir = direct_repo / "nested_cfg"
+    env_nested = {
+        **env_same,
+        "GEMINI_CONFIG_DIR": str(nested_gemini_dir),
+    }
+    res_nested_inst = subprocess.run(
+        [str(direct_script), "install"], env=env_nested, text=True, capture_output=True, timeout=15
+    )
+    assert res_nested_inst.returncode != 0
+    assert not nested_gemini_dir.exists()
+
+    res_nested_uninst = subprocess.run(
+        [str(direct_script), "uninstall"], env=env_nested, text=True, capture_output=True, timeout=15
+    )
+    assert res_nested_uninst.returncode != 0
+
+
+def test_install_and_uninstall_backup_and_restore_both_standalone_skills_and_escape_tabs_cr(
+    tmp_path: Path,
+) -> None:
+    # Include \t and \r in cache dir name to exercise json_escape on \t and \r
+    tricky_cache_dir = tmp_path / "cache\twith\rcars"
+    gemini_dir = tmp_path / "gemini\tconfig"
+    home_dir = tmp_path / "home"
+    home_dir.mkdir()
+    env = {
+        "HOME": str(home_dir),
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "GEMINI_CONFIG_DIR": str(gemini_dir),
+        "CODEX_DELEGATE_CACHE_DIR": str(tricky_cache_dir),
+    }
+
+    rt_skill = gemini_dir / "skills" / "codex-roundtable"
+    del_skill = gemini_dir / "skills" / "codex-delegate"
+    rt_skill.mkdir(parents=True)
+    del_skill.mkdir(parents=True)
+    (rt_skill / "SKILL.md").write_text("standalone-roundtable-v1", encoding="utf-8")
+    (del_skill / "SKILL.md").write_text("standalone-delegate-v1", encoding="utf-8")
+
+    # 1. Install backs up BOTH standalone codex-roundtable and codex-delegate
+    res_inst = run_installer(["install"], env=env)
+    assert res_inst.returncode == 0, res_inst.stderr
+    assert not rt_skill.exists() and not rt_skill.is_symlink()
+    assert not del_skill.exists() and not del_skill.is_symlink()
+
+    rt_backup = tricky_cache_dir / "backup" / "codex-roundtable"
+    del_backup = tricky_cache_dir / "backup" / "codex-delegate"
+    assert (rt_backup / "SKILL.md").read_text(encoding="utf-8") == "standalone-roundtable-v1"
+    assert (del_backup / "SKILL.md").read_text(encoding="utf-8") == "standalone-delegate-v1"
+
+    # Verify manifest.json and status --json are valid JSON even with \t and \r in paths
+    manifest = json.loads((tricky_cache_dir / "backup" / "manifest.json").read_text(encoding="utf-8"))
+    assert "skills" in manifest
+    assert manifest["skills"]["codex-roundtable"]["backup_path"] == str(rt_backup)
+    assert manifest["skills"]["codex-delegate"]["backup_path"] == str(del_backup)
+
+    st_res = run_installer(["status", "--json"], env=env)
+    assert st_res.returncode == 0, st_res.stderr
+    st_data = json.loads(st_res.stdout)
+    assert st_data["installed"] is True
+    assert st_data["gemini_config_dir"] == str(gemini_dir)
+    assert st_data["backup_present"] is True
+    assert st_data["standalone_skill_present"] is False
+
+    # If standalone codex-delegate reappears before reinstall, primary backup stays intact and extra copy is archived
+    del_skill.mkdir(parents=True)
+    (del_skill / "SKILL.md").write_text("duplicate-delegate-v2", encoding="utf-8")
+    res_reinst = run_installer(["install"], env=env)
+    assert res_reinst.returncode == 0, res_reinst.stderr
+    assert not del_skill.exists()
+    assert (del_backup / "SKILL.md").read_text(encoding="utf-8") == "standalone-delegate-v1"
+    del_extras = list((tricky_cache_dir / "backup").glob("codex-delegate.*"))
+    assert len(del_extras) == 1
+    assert (del_extras[0] / "SKILL.md").read_text(encoding="utf-8") == "duplicate-delegate-v2"
+
+    # 2. Uninstall restores BOTH standalone skills cleanly
+    res_uninst = run_installer(["uninstall"], env=env)
+    assert res_uninst.returncode == 0, res_uninst.stderr
+    assert (rt_skill / "SKILL.md").read_text(encoding="utf-8") == "standalone-roundtable-v1"
+    assert (del_skill / "SKILL.md").read_text(encoding="utf-8") == "standalone-delegate-v1"
+    assert not rt_backup.exists()
+    assert not del_backup.exists()
+
 
 
 

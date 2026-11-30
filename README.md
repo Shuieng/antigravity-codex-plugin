@@ -93,7 +93,7 @@ git clone https://github.com/yss-off/antigravity-codex-plugin.git
 cd antigravity-codex-plugin
 
 # Install clean runtime symlinks into ~/.gemini/config/plugins/codex-delegate
-# and automatically back up any existing standalone ~/.gemini/config/skills/codex-roundtable
+# and automatically back up any existing standalone codex-roundtable / codex-delegate skills
 ./scripts/install_local.sh install
 
 # Inspect plugin symlink targets and backup status (human-readable or --json)
@@ -111,7 +111,7 @@ python3 skills/codex-delegate/scripts/codex_run.py status
 
 ```bash
 # Removes ~/.gemini/config/plugins/codex-delegate and restores any backed-up
-# standalone codex-roundtable skill from ~/.cache/codex-delegate/backup/
+# standalone codex-roundtable and codex-delegate skills from ~/.cache/codex-delegate/backup/
 ./scripts/install_local.sh uninstall
 ```
 
@@ -126,11 +126,11 @@ python3 skills/codex-delegate/scripts/codex_run.py status
 
 | Subcommand | Default Sandbox | Description |
 | :--- | :--- | :--- |
-| `status` | Read-only probe | Inspect launcher resolution, proxy wrapper detection, `codex --version`, config defaults, and cache root. |
-| `start` | `read-only` | Start a new `Codex Thread` via `--prompt-file`, `--prompt`, or `stdin` (`-`); supports `--write` (isolated worktree) and `--in-place`. |
-| `reply` | `read-only` | Resume an existing `Codex Thread` (`<thread_id>` or `--last`) with enforced sandboxing and full artifact caching. |
-| `fork` | `read-only` | Branch an existing `Codex Thread` (`<thread_id>`) into a new independent `Codex Thread` to explore an alternative approach. |
-| `review` | `read-only` | Run grounded bug and regression review (`--uncommitted`, `--base <branch>`, `--commit <sha>`, or custom focus prompt). |
+| `status` | Read-only probe | Inspect launcher resolution, live proxy TCP reachability (`proxy_url`, `proxy_reachable`), `codex --version`, config defaults, and cache root. |
+| `start` | `read-only` | Start a new `Codex Thread` via `--prompt-file` or `stdin` (`-`); supports `--fresh`, `--write` (isolated worktree), and `--in-place`. |
+| `reply` | `read-only` | Resume an existing `Codex Thread` (`<thread_id>` or `--last`), automatically inspecting active thread worktrees with enforced sandboxing. |
+| `fork` | `read-only` | Branch an existing `Codex Thread` (`<thread_id>`) into a new independent `Codex Thread` (`--write` creates a fresh isolated worktree by default). |
+| `review` | `read-only` | Run grounded bug and regression review (`--uncommitted`, `--base <branch>`, `--commit <sha>`, or custom focus via `stdin`/`--prompt-file`). |
 | `adversarial-review` | `read-only` (`--fresh`) | Run skeptical architecture, rollback, and edge-case review with `file:line` citations and optional `--spec <path>` checking. |
 | `cancel` | Process-group signal | Terminate an active background `<run_id>` across its entire child process group (`SIGTERM` $\rightarrow$ `SIGKILL`) and mark `meta.json` cancelled. |
 | `cleanup` | Worktree maintenance | Remove delegated temporary Git worktrees cleanly by `<run_id>` or `--all` without touching your primary checkout. |
@@ -144,16 +144,20 @@ python3 "$RUNNER" status
 # Deep read-only architectural audit (unbounded background duration)
 python3 "$RUNNER" start --cwd . --reasoning-effort xhigh --prompt-file brief.md
 
-# Continue or fork a Codex Thread
-python3 "$RUNNER" reply <thread_id> --prompt "Verify edge cases in error recovery."
-python3 "$RUNNER" fork <thread_id> --prompt "Explore a lock-free alternative."
+# Continue or fork a Codex Thread via stdin (no shell-string escaping hazards)
+python3 "$RUNNER" reply <thread_id> - <<'EOF'
+Verify edge cases in error recovery.
+EOF
+python3 "$RUNNER" fork <thread_id> - <<'EOF'
+Explore a lock-free alternative.
+EOF
 
 # Authorized write delegation inside an isolated Git worktree (main branch stays clean)
 python3 "$RUNNER" start --cwd . --write --prompt-file task.md
 
 # Standard diff review and fresh post-implementation adversarial review against a spec
 python3 "$RUNNER" review --cwd . --uncommitted
-python3 "$RUNNER" adversarial-review --fresh --cwd . --uncommitted --spec resolution_brief.md
+python3 "$RUNNER" adversarial-review --fresh --cwd . --spec resolution_brief.md --base main
 
 # Cancel a running delegation or clean up temporary delegated worktrees
 python3 "$RUNNER" cancel <run_id>
@@ -176,7 +180,7 @@ RT_CTL="skills/codex-roundtable/scripts/roundtable_ctl.py"
 
 # Start an in-place roundtable or spawn a dedicated roundtable Conversation
 python3 "$RT_CTL" init --topic "Worktree isolation contract"
-python3 "$RT_CTL" spawn --topic "Worktree isolation contract" --question "Compare managed git worktree vs codex --worktree"
+python3 "$RT_CTL" spawn --topic "Worktree isolation contract" --question "Compare managed git worktrees vs in-place mutations"
 
 # Update Three-Bucket ledger state and check thread rotation
 python3 "$RT_CTL" update --roundtable-id <id> --codex-thread-id <tid> --increment-round --add-input-tokens 42000 --add-fact "codex_run.py uses start_new_session=True"
@@ -190,11 +194,11 @@ python3 "$RT_CTL" resolve --roundtable-id <id> --decision "Default --write to is
 
 ## Safety Guardrails
 
-- **Read-Only Default Across Exploratory Commands**: `start`, `reply`, `fork`, `review`, and `adversarial-review` explicitly force `read-only` sandboxing on every invocation regardless of local `~/.codex/config.toml` defaults. Overriding `sandbox_mode` via `-c/--config` is rejected, and `--dangerously-bypass-approvals-and-sandbox` is never exposed.
-- **Isolated `--worktree` Mutations by Default**: Passing `--write` executes mutations inside an isolated temporary Git worktree recorded in `meta.json` so changes can be inspected and diff-reviewed before touching your working checkout. Requesting `--write` inside a non-Git directory fails fast unless `--in-place` is explicitly passed.
-- **Stdin/File Prompt Transport**: Prompts are delivered over `stdin` or `--prompt-file` rather than interpolated shell strings, preventing shell-escaping corruption on multi-line code blocks, quotes, backticks, and LaTeX math.
+- **Read-Only Default Across Exploratory Commands**: `start`, `reply`, `fork`, `review`, and `adversarial-review` explicitly force `read-only` sandboxing on every invocation regardless of local `~/.codex/config.toml` defaults. Overriding `sandbox_mode`, `sandbox_permissions`, `approval_policy`, or `dangerously_bypass*` via `-c/--config` is rejected, `--add-dir` requires `--write`, and `--dangerously-bypass-approvals-and-sandbox` is never exposed.
+- **Isolated `--write` Worktree Mutations by Default**: Passing `--write` executes mutations inside an isolated temporary Git worktree recorded in `meta.json` so changes can be inspected and diff-reviewed before touching your working checkout. Requesting `--write` inside a non-Git directory fails fast unless `--in-place` is explicitly passed.
+- **Stdin/File Prompt Transport**: Prompts are delivered exclusively over `stdin` or `--prompt-file` rather than inline shell strings, preventing shell-escaping corruption on multi-line code blocks, quotes, backticks, and LaTeX math.
 - **Process-Group Lifecycle Hygiene**: Child `codex` processes run in isolated sessions (`start_new_session=True`), ensuring `cancel` or `SIGINT`/`SIGTERM` reaps the entire process tree without background quota leaks.
-- **Fresh-Thread Post-Implementation Review**: Concluding a roundtable requires verifying subsequent code changes in a brand-new `--fresh` `Codex Thread` (`adversarial-review --fresh --spec <resolution_brief.md>`), eliminating co-author confirmation bias.
+- **Fresh-Thread Post-Implementation Review**: Concluding a roundtable requires verifying subsequent code changes in a brand-new `--fresh` `Codex Thread` (`adversarial-review --fresh --spec <resolution_brief.md> --base <branch>`), eliminating co-author confirmation bias.
 
 ---
 

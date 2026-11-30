@@ -439,7 +439,7 @@ def test_reply_and_fork_enforce_readonly_config_and_track_thread_lineage(tmp_pat
     assert cap_reply["stdin"] == "Verify edge case on empty input."
 
     # Also support `reply last` -> `--last`
-    res_last = run_cli(["reply", "last", "--prompt", "Continue latest"], env=env_reply)
+    res_last = run_cli(["reply", "last"], env=env_reply, input_text="Continue latest")
     assert res_last.returncode == 0, res_last.stderr
     cap_last = json.loads(capture_file.read_text(encoding="utf-8"))
     assert cap_last["argv"][-2:] == ["--last", "-"]
@@ -503,10 +503,6 @@ def test_common_options_forwarding_and_sandbox_override_rejection(tmp_path: Path
             "0195f3a0-aaaa-7bbb-8ccc-ddddeeeeffff",
             "--cwd",
             str(work_dir),
-            "--add-dir",
-            str(extra_dir_1),
-            "--add-dir",
-            str(extra_dir_2),
             "--model",
             "gpt-5.4",
             "--reasoning-effort",
@@ -520,20 +516,16 @@ def test_common_options_forwarding_and_sandbox_override_rejection(tmp_path: Path
             "shell_environment_policy.inherit=all",
             "-c",
             "features.fast_search=true",
-            "--prompt",
-            "Inspect diagrams and extra dirs",
         ],
         env=env,
+        input_text="Inspect diagrams in read-only mode",
     )
     assert res.returncode == 0, res.stderr
 
     argv = json.loads(capture_file.read_text(encoding="utf-8"))["argv"]
     resume_idx = argv.index("resume")
-    # -C and --add-dir belong on top-level `codex exec` BEFORE `resume` so clap accepts them
-    pre_sub = argv[:resume_sub_idx] if (resume_sub_idx := resume_idx) else []
+    pre_sub = argv[:resume_idx]
     assert "-C" in pre_sub and str(work_dir) in pre_sub
-    assert pre_sub.count("--add-dir") == 2
-    assert str(extra_dir_1) in pre_sub and str(extra_dir_2) in pre_sub
 
     post_sub = argv[resume_idx + 1 :]
     assert "-m" in post_sub and post_sub[post_sub.index("-m") + 1] == "gpt-5.4"
@@ -545,19 +537,62 @@ def test_common_options_forwarding_and_sandbox_override_rejection(tmp_path: Path
     assert "features.fast_search=true" in post_sub
     assert 'sandbox_mode="read-only"' in post_sub
 
-    # Attempting to subvert read-only sandboxing via -c sandbox_mode=... must fail fast
-    bypass = run_cli(
+    # --add-dir is rejected on read-only runs, and allowed when --write is passed
+    capture_file.unlink(missing_ok=True)
+    ro_add_dir = run_cli(
+        ["start", "--cwd", str(work_dir), "--add-dir", str(extra_dir_1), "--skip-git-repo-check"],
+        env=env,
+        input_text="Attempt read-only --add-dir",
+    )
+    assert ro_add_dir.returncode != 0
+    assert "--add-dir" in ro_add_dir.stderr and "--write" in ro_add_dir.stderr
+    assert not capture_file.exists(), "Codex must not launch when read-only --add-dir is rejected"
+
+    rw_add_dir = run_cli(
         [
-            "start",
-            "-c",
-            'sandbox_mode="danger-full-access"',
-            "--prompt",
-            "Attempt bypass",
+            "reply",
+            "0195f3a0-aaaa-7bbb-8ccc-ddddeeeeffff",
+            "--write",
+            "--in-place",
+            "--cwd",
+            str(work_dir),
+            "--add-dir",
+            str(extra_dir_1),
+            "--add-dir",
+            str(extra_dir_2),
         ],
         env=env,
+        input_text="Authorized write with extra dirs",
     )
-    assert bypass.returncode != 0
-    assert "sandbox_mode" in bypass.stderr
+    assert rw_add_dir.returncode == 0, rw_add_dir.stderr
+    rw_argv = json.loads(capture_file.read_text(encoding="utf-8"))["argv"]
+    rw_pre = rw_argv[: rw_argv.index("resume")]
+    assert rw_pre.count("--add-dir") == 2
+    assert str(extra_dir_1) in rw_pre and str(extra_dir_2) in rw_pre
+
+    # Attempting to subvert sandboxing or approval policy via any dotted/quoted/nested -c form must fail fast
+    forbidden_overrides = [
+        'sandbox_mode="danger-full-access"',
+        '"sandbox_mode" = "workspace-write"',
+        "'sandbox_mode'='danger-full-access'",
+        'projects."/tmp/my.repo".sandbox_mode="danger-full-access"',
+        'projects."/tmp/repo"."sandbox_permissions"=["disk-full-write-access"]',
+        'sandbox_permissions=["disk-full-write-access"]',
+        'approval_policy="never"',
+        'profiles.default.approval_policy = "never"',
+        'dangerously_bypass_approvals_and_sandbox=true',
+        'features.dangerously_bypass_hook_trust=true',
+        'projects."/tmp/repo" = { sandbox_mode = "danger-full-access" }',
+    ]
+    for bad_cfg in forbidden_overrides:
+        capture_file.unlink(missing_ok=True)
+        bypass = run_cli(
+            ["start", "--skip-git-repo-check", "-c", bad_cfg],
+            env=env,
+            input_text="Attempt bypass",
+        )
+        assert bypass.returncode != 0, f"Expected forbidden -c override {bad_cfg!r} to be rejected"
+        assert not capture_file.exists(), f"Codex must not launch for forbidden -c override {bad_cfg!r}"
 
 
 def test_large_response_returns_structured_head_tail_preview_and_preserves_full_file(tmp_path: Path) -> None:
@@ -587,7 +622,7 @@ def test_large_response_returns_structured_head_tail_preview_and_preserves_full_
         "FAKE_CODEX_RESPONSE_FILE": str(large_file),
     }
 
-    res = run_cli(["start", "--prompt", "Run repository-wide audit"], env=env)
+    res = run_cli(["start"], env=env, input_text="Run repository-wide audit")
     assert res.returncode == 0, res.stderr
 
     run_dirs = list((cache_dir / "runs").iterdir())
@@ -618,13 +653,14 @@ def test_large_response_returns_structured_head_tail_preview_and_preserves_full_
     near_file.write_text(near_limit_body, encoding="utf-8")
     env_near = {**env, "FAKE_CODEX_RESPONSE_FILE": str(near_file)}
 
-    res_inline = run_cli(["start", "--prompt", "Near limit inline check"], env=env_near)
+    res_inline = run_cli(["start"], env=env_near, input_text="Near limit inline check")
     assert res_inline.returncode == 0, res_inline.stderr
     assert near_limit_body in res_inline.stdout
 
     res_custom_cap = run_cli(
-        ["start", "--max-inline-bytes", "600", "--prompt", "Custom inline cap check"],
+        ["start", "--max-inline-bytes", "600"],
         env=env_near,
+        input_text="Custom inline cap check",
     )
     assert res_custom_cap.returncode == 0, res_custom_cap.stderr
     assert "NEAR_LIMIT_START" in res_custom_cap.stdout
@@ -664,11 +700,11 @@ def test_timeout_kills_process_group_and_default_timeout_is_unbounded(tmp_path: 
     }
 
     # Invalid non-positive --timeout values are rejected immediately
-    bad_timeout = run_cli(["start", "--timeout", "0", "--prompt", "Invalid timeout"], env=base_env)
+    bad_timeout = run_cli(["start", "--timeout", "0"], env=base_env, input_text="Invalid timeout")
     assert bad_timeout.returncode == 2
 
     # Default run has timeout_seconds = None (unbounded)
-    res_ok = run_cli(["start", "--prompt", "Default unbounded check"], env=base_env)
+    res_ok = run_cli(["start"], env=base_env, input_text="Default unbounded check")
     assert res_ok.returncode == 0
     ok_runs = list((cache_dir / "runs").iterdir())
     assert len(ok_runs) == 1
@@ -685,7 +721,7 @@ def test_timeout_kills_process_group_and_default_timeout_is_unbounded(tmp_path: 
         "FAKE_CODEX_SPAWN_SLEEP_PID_FILE": str(grandchild_pid_file),
         "FAKE_CODEX_SLEEP_SECONDS": "30",
     }
-    res_to = run_cli(["start", "--timeout", "0.5", "--prompt", "Will time out"], env=slow_env)
+    res_to = run_cli(["start", "--timeout", "0.5"], env=slow_env, input_text="Will time out")
     assert res_to.returncode != 0
     assert "status=timed_out" in res_to.stdout
 
@@ -718,7 +754,7 @@ def test_nonzero_codex_exit_surfaces_error_and_persists_all_cache_files(tmp_path
         "FAKE_CODEX_ERROR_EVENT": "Model quota temporarily exhausted",
         "FAKE_CODEX_STDERR": "Upstream 429 error detail\n",
     }
-    res = run_cli(["start", "--prompt", "Trigger failure"], env=env)
+    res = run_cli(["start"], env=env, input_text="Trigger failure")
     assert res.returncode == 3
     assert "status=failed" in res.stdout
     combined = res.stdout + "\n" + res.stderr
@@ -791,7 +827,7 @@ def test_automatic_cache_pruning_removes_expired_and_excess_runs_safely(tmp_path
         "CODEX_DELEGATE_CACHE_DIR": str(cache_dir),
     }
 
-    res = run_cli(["start", "--prompt", "Trigger automatic cache pruning"], env=env)
+    res = run_cli(["start"], env=env, input_text="Trigger automatic cache pruning")
     assert res.returncode == 0, res.stderr
 
     remaining_names = {p.name for p in runs_dir.iterdir()}
@@ -835,7 +871,7 @@ def test_default_xdg_cache_resolution_and_jsonl_message_fallback(tmp_path: Path)
     # 2. XDG_CACHE_HOME fallback -> $XDG_CACHE_HOME/codex-delegate
     xdg_dir = tmp_path / "custom_xdg"
     env_xdg = {**env_default, "XDG_CACHE_HOME": str(xdg_dir)}
-    res_xdg = run_cli(["start", "--prompt", "Check XDG cache fallback"], env=env_xdg)
+    res_xdg = run_cli(["start"], env=env_xdg, input_text="Check XDG cache fallback")
     assert res_xdg.returncode == 0, res_xdg.stderr
     assert len(list((xdg_dir / "codex-delegate" / "runs").iterdir())) == 1
 
@@ -885,8 +921,9 @@ def test_write_mode_isolates_in_git_worktree_reuses_thread_worktree_and_guards_n
         "FAKE_CODEX_WRITE_CONTENT": "def helper():\n    return 42\n",
     }
     res_w1 = run_cli(
-        ["start", "--write", "--cwd", str(repo_dir / "pkg"), "--prompt", "Create helper.py"],
+        ["start", "--write", "--cwd", str(repo_dir / "pkg")],
         env=env_w1,
+        input_text="Create helper.py",
     )
     assert res_w1.returncode == 0, res_w1.stderr
 
@@ -924,8 +961,9 @@ def test_write_mode_isolates_in_git_worktree_reuses_thread_worktree_and_guards_n
         "FAKE_CODEX_WRITE_CONTENT": "SECOND = True\n",
     }
     res_w2 = run_cli(
-        ["reply", thread_id, "--write", "--prompt", "Add second.py in same worktree"],
+        ["reply", thread_id, "--write"],
         env=env_w2,
+        input_text="Add second.py in same worktree",
     )
     assert res_w2.returncode == 0, res_w2.stderr
     cap_w2 = json.loads(capture_file.read_text(encoding="utf-8"))
@@ -943,8 +981,9 @@ def test_write_mode_isolates_in_git_worktree_reuses_thread_worktree_and_guards_n
         "FAKE_CODEX_WRITE_CONTENT": "FORK = 1\n",
     }
     res_w3 = run_cli(
-        ["fork", thread_id, "--write", "--new-worktree", "--cwd", str(repo_dir), "--prompt", "Fork into fresh wt"],
+        ["fork", thread_id, "--write", "--new-worktree", "--cwd", str(repo_dir)],
         env=env_w3,
+        input_text="Fork into fresh wt",
     )
     assert res_w3.returncode == 0, res_w3.stderr
     fork_runs = sorted((cache_dir / "runs").glob("*-fork-*"))
@@ -960,8 +999,9 @@ def test_write_mode_isolates_in_git_worktree_reuses_thread_worktree_and_guards_n
     non_git_dir.mkdir()
     capture_file.unlink(missing_ok=True)
     res_nongit = run_cli(
-        ["start", "--write", "--cwd", str(non_git_dir), "--prompt", "Should fail fast"],
+        ["start", "--write", "--cwd", str(non_git_dir)],
         env={**base_env, "FAKE_CODEX_WRITE_RELPATH": "oops.txt"},
+        input_text="Should fail fast",
     )
     assert res_nongit.returncode != 0
     assert "--in-place" in res_nongit.stderr
@@ -970,26 +1010,33 @@ def test_write_mode_isolates_in_git_worktree_reuses_thread_worktree_and_guards_n
     assert not (non_git_dir / "oops.txt").exists()
 
     # `--in-place` without `--write` and `--dangerously-bypass-approvals-and-sandbox` are rejected
-    res_inplace_only = run_cli(["start", "--in-place", "--cwd", str(non_git_dir), "--prompt", "No write flag"], env=base_env)
+    res_inplace_only = run_cli(
+        ["start", "--in-place", "--cwd", str(non_git_dir)],
+        env=base_env,
+        input_text="No write flag",
+    )
     assert res_inplace_only.returncode != 0
     res_bypass = run_cli(
-        ["start", "--dangerously-bypass-approvals-and-sandbox", "--prompt", "Forbidden bypass"],
+        ["start", "--dangerously-bypass-approvals-and-sandbox"],
         env=base_env,
+        input_text="Forbidden bypass",
     )
     assert res_bypass.returncode != 0
 
     wt_count_before = len(list((cache_dir / "worktrees").iterdir()))
     res_bad_cfg = run_cli(
-        ["start", "--write", "--cwd", str(repo_dir), "-c", 'sandbox_mode="danger-full-access"', "--prompt", "Bad cfg"],
+        ["start", "--write", "--cwd", str(repo_dir), "-c", 'sandbox_mode="danger-full-access"'],
         env=base_env,
+        input_text="Bad cfg",
     )
     assert res_bad_cfg.returncode != 0
     assert len(list((cache_dir / "worktrees").iterdir())) == wt_count_before, "Failed config validation must roll back worktree"
 
     # 5. Explicit `--write --in-place` runs directly in target directory
     res_inplace = run_cli(
-        ["start", "--write", "--in-place", "--cwd", str(non_git_dir), "--prompt", "Authorized in-place write"],
+        ["start", "--write", "--in-place", "--cwd", str(non_git_dir)],
         env={**base_env, "FAKE_CODEX_WRITE_RELPATH": "direct.txt", "FAKE_CODEX_WRITE_CONTENT": "in-place ok\n"},
+        input_text="Authorized in-place write",
     )
     assert res_inplace.returncode == 0, res_inplace.stderr
     assert (non_git_dir / "direct.txt").read_text(encoding="utf-8") == "in-place ok\n"
@@ -1018,8 +1065,9 @@ def test_cleanup_removes_delegated_worktrees_prunes_branches_and_protects_active
     run_ids_created: list[str] = []
     for idx in range(3):
         res = run_cli(
-            ["start", "--write", "--cwd", str(repo_dir), "--prompt", f"Write run {idx}"],
+            ["start", "--write", "--cwd", str(repo_dir)],
             env={**env, "FAKE_CODEX_THREAD_ID": f"0195f3a0-000{idx}-7000-8000-00000000000{idx}"},
+            input_text=f"Write run {idx}",
         )
         assert res.returncode == 0, res.stderr
         run_ids_created.append(extract_run_id(res.stdout))
@@ -1128,7 +1176,9 @@ def test_cancel_subcommand_and_signals_kill_entire_process_group_and_update_meta
     }
 
     # Seed one completed succeeded run to ensure cancel never clobbers completed runs
-    ok_res = run_cli(["start", "--prompt", "Quick completed run"], env=base_env)
+    bg_prompt_file = tmp_path / "bg_prompt.txt"
+    bg_prompt_file.write_text("Long background run\n", encoding="utf-8")
+    ok_res = run_cli(["start"], env=base_env, input_text="Quick completed run")
     assert ok_res.returncode == 0
     completed_dir = next(runs_dir.iterdir())
     completed_id = completed_dir.name
@@ -1141,7 +1191,7 @@ def test_cancel_subcommand_and_signals_kill_entire_process_group_and_update_meta
         "FAKE_CODEX_SLEEP_SECONDS": "60",
     }
     bg1 = subprocess.Popen(
-        [sys.executable, str(SCRIPT_PATH), "start", "--prompt", "Long background run 1"],
+        [sys.executable, str(SCRIPT_PATH), "start", "--prompt-file", str(bg_prompt_file)],
         env=env_slow1,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -1181,7 +1231,7 @@ def test_cancel_subcommand_and_signals_kill_entire_process_group_and_update_meta
         "FAKE_CODEX_SLEEP_SECONDS": "60",
     }
     bg2 = subprocess.Popen(
-        [sys.executable, str(SCRIPT_PATH), "start", "--prompt", "Long background run 2"],
+        [sys.executable, str(SCRIPT_PATH), "start", "--prompt-file", str(bg_prompt_file)],
         env=env_slow2,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -1217,7 +1267,7 @@ def test_cancel_subcommand_and_signals_kill_entire_process_group_and_update_meta
         "FAKE_CODEX_SLEEP_SECONDS": "60",
     }
     bg3 = subprocess.Popen(
-        [sys.executable, str(SCRIPT_PATH), "start", "--prompt", "Long background run 3"],
+        [sys.executable, str(SCRIPT_PATH), "start", "--prompt-file", str(bg_prompt_file)],
         env=env_slow3,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -1315,7 +1365,9 @@ def test_review_supports_targets_defaults_to_uncommitted_and_enforces_mutual_exc
     capture_file.unlink(missing_ok=True)
     assert run_cli(["review", "--uncommitted", "--base", "main"], env=env).returncode != 0
     assert run_cli(["review", "--base", "main", "--commit", "deadbeef"], env=env).returncode != 0
-    assert run_cli(["review", "--uncommitted", "--prompt", "Custom prompt"], env=env).returncode != 0
+    custom_rev_file = tmp_path / "custom_review_prompt.txt"
+    custom_rev_file.write_text("Custom prompt\n", encoding="utf-8")
+    assert run_cli(["review", "--uncommitted", "--prompt-file", str(custom_rev_file)], env=env).returncode != 0
     assert run_cli(["review", "--base", "main"], env=env, input_text="Piped custom prompt").returncode != 0
     assert run_cli(["review", "--write"], env=env).returncode != 0
     assert not capture_file.exists()
@@ -1384,7 +1436,7 @@ def test_adversarial_review_enforces_fresh_readonly_thread_embeds_spec_and_xml_g
     grounding_text = "".join(wrapped_root.find("grounding_rules").itertext())  # type: ignore[union-attr]
     assert "file:line" in grounding_text
 
-    # 2. Combining `--base`, `--spec` (with tricky XML chars `& < >`), and custom `--prompt` focus works cleanly
+    # 2. Combining `--base`, `--spec` (with tricky XML chars `& < >`), and custom stdin focus works cleanly
     tricky_spec = tmp_path / "tricky_spec.md"
     tricky_spec.write_text("Require x < 10 && y > 0 in `pkg/mod.py:1`.\n", encoding="utf-8")
     res_combo = run_cli(
@@ -1398,10 +1450,9 @@ def test_adversarial_review_enforces_fresh_readonly_thread_embeds_spec_and_xml_g
             str(tricky_spec),
             "--reasoning-effort",
             "xhigh",
-            "--prompt",
-            "Focus on rollback hazards & signal races <SIGTERM>",
         ],
         env=env,
+        input_text="Focus on rollback hazards & signal races <SIGTERM>",
     )
     assert res_combo.returncode == 0, res_combo.stderr
     cap_combo = json.loads(capture_file.read_text(encoding="utf-8"))
@@ -1425,13 +1476,58 @@ def test_adversarial_review_enforces_fresh_readonly_thread_embeds_spec_and_xml_g
     assert run_cli(["adversarial-review", "--write"], env=env).returncode != 0
 
 
+_PY39_STDLIB_FALLBACK = frozenset(
+    {
+        "__future__",
+        "argparse",
+        "ast",
+        "contextlib",
+        "datetime",
+        "errno",
+        "functools",
+        "hashlib",
+        "http",
+        "io",
+        "itertools",
+        "json",
+        "logging",
+        "math",
+        "os",
+        "pathlib",
+        "re",
+        "select",
+        "shlex",
+        "shutil",
+        "signal",
+        "socket",
+        "stat",
+        "subprocess",
+        "sys",
+        "tempfile",
+        "textwrap",
+        "threading",
+        "time",
+        "typing",
+        "urllib",
+        "uuid",
+        "xml",
+    }
+)
+
+
+def _stdlib_module_names() -> frozenset[str]:
+    if sys.version_info >= (3, 10) and hasattr(sys, "stdlib_module_names"):
+        return frozenset(sys.stdlib_module_names)
+    return _PY39_STDLIB_FALLBACK
+
+
 def test_delegate_skill_md_and_runner_stdlib_contract() -> None:
     import ast
     import re
 
-    # 1. Verify codex_run.py uses strictly Python stdlib modules and never exposes sandbox-bypass flags
+    # 1. Verify codex_run.py uses strictly Python 3.9+ stdlib modules and never exposes sandbox-bypass flags
     source = SCRIPT_PATH.read_text(encoding="utf-8")
-    tree = ast.parse(source, filename=str(SCRIPT_PATH))
+    tree = ast.parse(source, filename=str(SCRIPT_PATH), feature_version=(3, 9))
     imported_roots: set[str] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -1439,8 +1535,11 @@ def test_delegate_skill_md_and_runner_stdlib_contract() -> None:
                 imported_roots.add(alias.name.split(".")[0])
         elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
             imported_roots.add(node.module.split(".")[0])
-    non_stdlib = imported_roots - sys.stdlib_module_names
+    non_stdlib = imported_roots - _stdlib_module_names()
     assert not non_stdlib, f"Third-party imports forbidden in codex_run.py: {non_stdlib}"
+    assert not (imported_roots - _PY39_STDLIB_FALLBACK), (
+        f"Imports must also exist in Python 3.9 fallback set: {imported_roots - _PY39_STDLIB_FALLBACK}"
+    )
     assert "--dangerously-bypass-approvals-and-sandbox" not in source
 
     # 2. Verify skills/codex-delegate/SKILL.md structure, bilingual triggers, and protocol guidance
@@ -1448,6 +1547,7 @@ def test_delegate_skill_md_and_runner_stdlib_contract() -> None:
     assert skill_md.is_file(), "skills/codex-delegate/SKILL.md must exist"
     raw = skill_md.read_text(encoding="utf-8")
     assert "/home/" not in raw and "/Users/" not in raw
+    assert not re.search(r"--prompt(?!-file)\b", raw), "SKILL.md must not reference removed inline --prompt flag"
 
     fm_match = re.match(r"^---\n(.*?)\n---\n(.*)$", raw, flags=re.DOTALL)
     assert fm_match is not None, "SKILL.md must start with valid YAML frontmatter"
@@ -1460,6 +1560,7 @@ def test_delegate_skill_md_and_runner_stdlib_contract() -> None:
     assert re.search(r"[\u4e00-\u9fff]", frontmatter), (
         "SKILL.md description must include Chinese trigger phrases alongside English"
     )
+    assert len(frontmatter) <= 520, f"Frontmatter description should avoid synonym stuffing (got {len(frontmatter)} chars)"
 
     # Cross-references and glossary alignment
     assert "./scripts/codex_run.py" in body
@@ -1482,12 +1583,402 @@ def test_delegate_skill_md_and_runner_stdlib_contract() -> None:
     assert "--write" in body and "--in-place" in body
     assert "diff" in body and "worktree" in body.lower()
     assert "--spec" in body and "--fresh" in body
+    assert re.search(r"adversarial-review\s+--fresh\s+--spec\s+\S+\s+--base\b", body), (
+        "SKILL.md post-implementation review command must align `adversarial-review --fresh --spec <brief> --base <branch>`"
+    )
     assert "last_message.md" in body
 
     non_empty_lines = [ln for ln in raw.splitlines() if ln.strip()]
     assert len(non_empty_lines) <= 135, (
         f"SKILL.md should stay concise and scannable (got {len(non_empty_lines)} non-empty lines)"
     )
+
+
+def test_unsafe_and_dead_flags_rejected_and_cleanup_enforces_cache_worktree_boundary(
+    tmp_path: Path,
+) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    fake_codex = make_fake_codex(home / ".local" / "bin" / "codex")
+    cache_dir = tmp_path / "cache"
+    repo_dir = init_git_repo(tmp_path / "repo")
+
+    env = {
+        "HOME": str(home),
+        "PATH": f"{fake_codex.parent}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+        "CODEX_DELEGATE_CACHE_DIR": str(cache_dir),
+    }
+
+    # 1. Inline --prompt is removed across all execution subcommands (must use stdin or --prompt-file)
+    for sub_args in (
+        ["start", "--prompt", "inline"],
+        ["reply", "0195f3a0-1111", "--prompt", "inline"],
+        ["fork", "0195f3a0-1111", "--prompt", "inline"],
+        ["review", "--prompt", "inline"],
+        ["adversarial-review", "--prompt", "inline"],
+    ):
+        assert run_cli(sub_args, env=env).returncode != 0, f"Expected --prompt to be rejected in {sub_args}"
+
+    # 2. Unsafe --worktree-path, dead --json on cancel/cleanup, and meaningless review --fresh are rejected
+    ext_wt = tmp_path / "user_owned_worktree"
+    subprocess.run(
+        ["git", "worktree", "add", "-b", "user-feature", str(ext_wt), "HEAD"],
+        cwd=repo_dir,
+        check=True,
+        capture_output=True,
+    )
+    (ext_wt / "uncommitted_user_work.txt").write_text("DO NOT DELETE\n", encoding="utf-8")
+
+    for bad_args in (
+        ["start", "--write", "--worktree-path", str(ext_wt)],
+        ["reply", "0195f3a0-1111", "--write", "--worktree-path", str(ext_wt)],
+        ["fork", "0195f3a0-1111", "--write", "--worktree-path", str(ext_wt)],
+        ["cancel", "--all", "--json"],
+        ["cleanup", "--all", "--json"],
+        ["review", "--cwd", str(repo_dir), "--fresh"],
+    ):
+        assert run_cli(bad_args, env=env).returncode != 0, f"Expected {bad_args} to be rejected"
+
+    # 3. `fresh` metadata field is recorded accurately (`start --fresh` & `adversarial-review` -> True; plain `start` -> False)
+    r_plain = run_cli(["start", "--cwd", str(repo_dir)], env=env, input_text="Plain start")
+    assert r_plain.returncode == 0, r_plain.stderr
+    meta_plain = json.loads((cache_dir / "runs" / extract_run_id(r_plain.stdout) / "meta.json").read_text(encoding="utf-8"))
+    assert meta_plain["fresh"] is False
+
+    r_fresh = run_cli(["start", "--fresh", "--cwd", str(repo_dir)], env=env, input_text="Explicit fresh start")
+    assert r_fresh.returncode == 0, r_fresh.stderr
+    meta_fresh = json.loads((cache_dir / "runs" / extract_run_id(r_fresh.stdout) / "meta.json").read_text(encoding="utf-8"))
+    assert meta_fresh["fresh"] is True
+
+    r_adv = run_cli(["adversarial-review", "--cwd", str(repo_dir), "--commit", "HEAD"], env=env)
+    assert r_adv.returncode == 0, r_adv.stderr
+    meta_adv = json.loads((cache_dir / "runs" / extract_run_id(r_adv.stdout) / "meta.json").read_text(encoding="utf-8"))
+    assert meta_adv["fresh"] is True
+
+    # 4. `cleanup` MUST verify worktree_path is strictly inside <cache_root>/worktrees/ BEFORE `git worktree remove --force`
+    rogue_id = "20261130T000000Z-start-roguewt1"
+    rogue_dir = cache_dir / "runs" / rogue_id
+    rogue_dir.mkdir(parents=True, exist_ok=True)
+    (rogue_dir / "meta.json").write_text(
+        json.dumps(
+            {
+                "run_id": rogue_id,
+                "status": "succeeded",
+                "source_repo_root": str(repo_dir),
+                "worktree_path": str(ext_wt),
+                "worktree_branch": "codex-delegate/rogue",
+                "worktree_cleaned": False,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    res_rogue_clean = run_cli(["cleanup", rogue_id], env=env)
+    assert res_rogue_clean.returncode != 0
+    assert ext_wt.is_dir(), "External user worktree outside <cache>/worktrees/ must NEVER be removed by cleanup!"
+    assert (ext_wt / "uncommitted_user_work.txt").read_text(encoding="utf-8") == "DO NOT DELETE\n"
+
+
+def test_fork_write_creates_fresh_worktree_and_readonly_reply_resolves_prior_worktree(
+    tmp_path: Path,
+) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    fake_codex = make_fake_codex(home / ".local" / "bin" / "codex")
+    cache_dir = tmp_path / "cache"
+    capture_file = tmp_path / "capture.json"
+    repo_dir = init_git_repo(tmp_path / "repo")
+    tid_a = "0195f3a0-aaaa-7111-8222-333344445555"
+
+    base_env = {
+        "HOME": str(home),
+        "PATH": f"{fake_codex.parent}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+        "CODEX_DELEGATE_CACHE_DIR": str(cache_dir),
+        "FAKE_CODEX_CAPTURE": str(capture_file),
+        "FAKE_CODEX_THREAD_ID": tid_a,
+    }
+
+    # 1. Initial `start --write` inside `pkg/` creates isolated worktree wt_a and edits `pkg/draft.py`
+    r_start = run_cli(
+        ["start", "--write", "--cwd", str(repo_dir / "pkg")],
+        env={
+            **base_env,
+            "FAKE_CODEX_WRITE_RELPATH": "draft.py",
+            "FAKE_CODEX_WRITE_CONTENT": "DRAFT = 1\n",
+        },
+        input_text="Write draft.py",
+    )
+    assert r_start.returncode == 0, r_start.stderr
+    wt_a = cache_dir / "worktrees" / extract_run_id(r_start.stdout)
+    assert (wt_a / "pkg" / "draft.py").is_file()
+
+    # 2. Read-only `reply <tid>` runs inside wt_a/pkg (seeing draft.py) while strictly enforcing read-only sandbox
+    r_ro_tid = run_cli(
+        ["reply", tid_a],
+        env=base_env,
+        input_text="Inspect draft.py in read-only mode",
+    )
+    assert r_ro_tid.returncode == 0, r_ro_tid.stderr
+    cap_ro_tid = json.loads(capture_file.read_text(encoding="utf-8"))
+    assert 'sandbox_mode="read-only"' in cap_ro_tid["argv"]
+    assert Path(cap_ro_tid["effective_dir"]).resolve() == (wt_a / "pkg").resolve()
+
+    # 3. Read-only `reply last` (with explicit --cwd mapped from source repo subdir) runs inside wt_a/pkg AND passes --all
+    r_ro_last = run_cli(
+        ["reply", "last", "--cwd", str(repo_dir / "pkg")],
+        env=base_env,
+        input_text="Inspect via reply last",
+    )
+    assert r_ro_last.returncode == 0, r_ro_last.stderr
+    cap_ro_last = json.loads(capture_file.read_text(encoding="utf-8"))
+    assert 'sandbox_mode="read-only"' in cap_ro_last["argv"]
+    assert Path(cap_ro_last["effective_dir"]).resolve() == (wt_a / "pkg").resolve()
+    assert "--all" in cap_ro_last["argv"]
+    assert cap_ro_last["argv"][-3:] == ["--all", "--last", "-"]
+
+    # 4. `fork <tid> --write` WITHOUT `--new-worktree` creates its own fresh isolated worktree by default
+    r_fork_w = run_cli(
+        ["fork", tid_a, "--write", "--cwd", str(repo_dir / "pkg")],
+        env={
+            **base_env,
+            "FAKE_CODEX_THREAD_ID": "0195f3a0-bbbb-7111-8222-333344446666",
+            "FAKE_CODEX_WRITE_RELPATH": "fork_branch.py",
+            "FAKE_CODEX_WRITE_CONTENT": "FORK_DEFAULT = True\n",
+        },
+        input_text="Fork into default isolated worktree",
+    )
+    assert r_fork_w.returncode == 0, r_fork_w.stderr
+    fork_run_id = extract_run_id(r_fork_w.stdout)
+    fork_meta = json.loads((cache_dir / "runs" / fork_run_id / "meta.json").read_text(encoding="utf-8"))
+    wt_fork = Path(fork_meta["worktree_path"])
+    assert wt_fork.resolve() != wt_a.resolve(), "fork --write must create a new isolated worktree by default"
+    assert fork_meta["worktree_reused"] is False
+    assert (wt_fork / "pkg" / "fork_branch.py").is_file()
+    assert not (wt_a / "pkg" / "fork_branch.py").exists()
+
+
+def test_signal_cancellation_with_sigterm_ignoring_child_and_zombie_reaping_without_procfs(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    import importlib.util
+    import signal
+    import time
+
+    # 1. Stubborn child that traps SIGTERM: sending SIGTERM to codex_run.py while blocked in unbounded wait
+    # must NOT re-entrantly deadlock _waitpid_lock inside the signal handler and must escalate to SIGKILL cleanly.
+    home = tmp_path / "home"
+    home.mkdir()
+    cache_dir = tmp_path / "cache"
+    runs_dir = cache_dir / "runs"
+    ready_file = tmp_path / "stubborn_ready.pid"
+    prompt_file = tmp_path / "prompt.txt"
+    prompt_file.write_text("Stubborn child test\n", encoding="utf-8")
+
+    write_executable(
+        home / ".local" / "bin" / "codex",
+        f"#!{sys.executable}\n"
+        "import os, signal, time\n"
+        "from pathlib import Path\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        f"Path({str(ready_file)!r}).write_text(str(os.getpid()), encoding='utf-8')\n"
+        "time.sleep(60)\n",
+    )
+
+    env = {
+        "HOME": str(home),
+        "PATH": f"{home / '.local' / 'bin'}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+        "CODEX_DELEGATE_CACHE_DIR": str(cache_dir),
+    }
+
+    bg = subprocess.Popen(
+        [sys.executable, str(SCRIPT_PATH), "start", "--prompt-file", str(prompt_file)],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        run_dir, meta_running = wait_for_running_run(runs_dir, ready_file, existing_ids=set())
+        stubborn_pid = int(ready_file.read_text(encoding="utf-8").strip())
+        # Give main thread 50ms to enter unbounded wait so SIGTERM hits while waiting
+        time.sleep(0.05)
+
+        os.kill(bg.pid, signal.SIGTERM)
+        out, _ = bg.communicate(timeout=4.5)
+        assert bg.returncode == 128 + signal.SIGTERM
+        assert "status=cancelled" in out
+        assert not pid_is_alive(stubborn_pid)
+        meta_final = json.loads((run_dir / "meta.json").read_text(encoding="utf-8"))
+        assert meta_final["status"] == "cancelled"
+    finally:
+        if bg.poll() is None:
+            bg.kill()
+            bg.wait(timeout=2)
+        if ready_file.is_file():
+            try:
+                os.kill(int(ready_file.read_text(encoding="utf-8").strip()), signal.SIGKILL)
+            except OSError:
+                pass
+
+    # 2. On systems without /proc (e.g. macOS), terminate_process_group must reap proc via proc.poll()
+    # BEFORE probing os.killpg(pgid, 0) so a zombie group leader does not stall for 2.5s.
+    spec = importlib.util.spec_from_file_location("codex_run_mod", SCRIPT_PATH)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    orig_is_dir = Path.is_dir
+    monkeypatch.setattr(
+        Path,
+        "is_dir",
+        lambda self: False if str(self) == "/proc" else orig_is_dir(self),
+    )
+
+    child = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        start_new_session=True,
+    )
+    t0 = time.monotonic()
+    mod.terminate_process_group(child)
+    elapsed = time.monotonic() - t0
+    assert child.poll() is not None
+    assert elapsed < 0.8, f"Expected fast zombie reaping without /proc, stalled for {elapsed:.2f}s"
+
+
+def test_relative_codex_bin_live_proxy_status_and_adversarial_multicommit_diff(
+    tmp_path: Path,
+) -> None:
+    import socket
+
+    home = tmp_path / "home"
+    home.mkdir()
+    cache_dir = tmp_path / "cache"
+    capture_file = tmp_path / "capture.json"
+
+    # 1. Relative CODEX_BIN="./rel_bin/codex" resolves to abspath before Popen(..., cwd=effective_cwd)
+    caller_dir = tmp_path / "caller_cwd"
+    caller_dir.mkdir()
+    make_fake_codex(caller_dir / "rel_bin" / "codex")
+    other_work_dir = tmp_path / "other_cwd"
+    other_work_dir.mkdir()
+
+    rel_env = {
+        "HOME": str(home),
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "CODEX_BIN": "./rel_bin/codex",
+        "CODEX_DELEGATE_CACHE_DIR": str(cache_dir),
+        "FAKE_CODEX_CAPTURE": str(capture_file),
+    }
+    res_rel = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT_PATH),
+            "start",
+            "--cwd",
+            str(other_work_dir),
+            "--skip-git-repo-check",
+        ],
+        cwd=caller_dir,
+        env=rel_env,
+        input="Run with relative CODEX_BIN",
+        text=True,
+        capture_output=True,
+        timeout=15,
+    )
+    assert res_rel.returncode == 0, res_rel.stderr
+
+    # 2. Live proxy TCP reachability in `status` (None when absent, True when listening, False when closed)
+    nvm_bin = make_version_shim(
+        home / ".nvm" / "versions" / "node" / "v22.4.0" / "bin" / "codex",
+        "codex-cli 0.172.0",
+    )
+    write_executable(
+        home / ".local" / "bin" / "codex",
+        f"#!{sys.executable}\n"
+        "import subprocess, sys\n"
+        f"sys.exit(subprocess.call([{str(nvm_bin)!r}, *sys.argv[1:]]))\n",
+    )
+    status_env_none = {
+        "HOME": str(home),
+        "PATH": "/usr/bin:/bin",
+        "CODEX_DELEGATE_CACHE_DIR": str(cache_dir),
+    }
+    st_none = json.loads(run_cli(["status"], env=status_env_none).stdout)
+    assert st_none["proxy_url"] is None
+    assert st_none["proxy_reachable"] is None
+
+    proxy_env_file = home / ".config" / "codex" / "clash-proxy.env"
+    proxy_env_file.parent.mkdir(parents=True, exist_ok=True)
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(2)
+        live_port = listener.getsockname()[1]
+        proxy_env_file.write_text(f'export HTTPS_PROXY="http://127.0.0.1:{live_port}"\n', encoding="utf-8")
+        st_live = json.loads(run_cli(["status"], env=status_env_none).stdout)
+        assert st_live["proxy_url"] == f"http://127.0.0.1:{live_port}"
+        assert st_live["proxy_reachable"] is True
+
+    # Once the listener socket is closed, TCP check reports proxy_reachable == False
+    st_closed = json.loads(run_cli(["status"], env=status_env_none).stdout)
+    assert st_closed["proxy_url"] == f"http://127.0.0.1:{live_port}"
+    assert st_closed["proxy_reachable"] is False
+
+    # Env HTTPS_PROXY override also works directly
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s_closed:
+        s_closed.bind(("127.0.0.1", 0))
+        dead_port = s_closed.getsockname()[1]
+    st_env_proxy = json.loads(
+        run_cli(["status"], env={**status_env_none, "HTTPS_PROXY": f"http://127.0.0.1:{dead_port}"}).stdout
+    )
+    assert st_env_proxy["proxy_url"] == f"http://127.0.0.1:{dead_port}"
+    assert st_env_proxy["proxy_reachable"] is False
+
+    # 3. `adversarial-review` auto-detects <merge_base>..HEAD on clean multi-commit feature branch ahead of main
+    repo_dir = tmp_path / "branch_repo"
+    repo_dir.mkdir()
+    subprocess.run(["git", "init", "-b", "main"], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo_dir, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=repo_dir, check=True)
+    (repo_dir / "a.py").write_text("A = 0\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "base on main"], cwd=repo_dir, check=True, capture_output=True)
+    base_sha = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=repo_dir, check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+    subprocess.run(["git", "checkout", "-b", "feat/multi-commit"], cwd=repo_dir, check=True, capture_output=True)
+    (repo_dir / "a.py").write_text("A = 1\n", encoding="utf-8")
+    subprocess.run(["git", "commit", "-am", "feat commit 1"], cwd=repo_dir, check=True, capture_output=True)
+    (repo_dir / "b.py").write_text("B = 2\n", encoding="utf-8")
+    subprocess.run(["git", "add", "b.py"], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "feat commit 2"], cwd=repo_dir, check=True, capture_output=True)
+
+    fake_codex = make_fake_codex(tmp_path / "fake_bin" / "codex")
+    adv_env = {
+        "HOME": str(home),
+        "PATH": f"{fake_codex.parent}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+        "CODEX_BIN": str(fake_codex),
+        "CODEX_DELEGATE_CACHE_DIR": str(cache_dir),
+        "FAKE_CODEX_CAPTURE": str(capture_file),
+    }
+    res_adv_branch = run_cli(["adversarial-review", "--cwd", str(repo_dir)], env=adv_env)
+    assert res_adv_branch.returncode == 0, res_adv_branch.stderr
+    adv_stdin = json.loads(capture_file.read_text(encoding="utf-8"))["stdin"]
+    assert f"{base_sha}..HEAD" in adv_stdin, (
+        f"Expected multi-commit branch range {base_sha}..HEAD in diff_scope, got:\n{adv_stdin}"
+    )
+
+    # On `main` itself (HEAD == main, clean working tree), falls back to inspecting HEAD
+    subprocess.run(["git", "checkout", "main"], cwd=repo_dir, check=True, capture_output=True)
+    res_adv_main = run_cli(["adversarial-review", "--cwd", str(repo_dir)], env=adv_env)
+    assert res_adv_main.returncode == 0, res_adv_main.stderr
+    adv_main_stdin = json.loads(capture_file.read_text(encoding="utf-8"))["stdin"]
+    assert "..HEAD" not in adv_main_stdin
+    assert "git show HEAD" in adv_main_stdin
+
+
+
+
 
 
 

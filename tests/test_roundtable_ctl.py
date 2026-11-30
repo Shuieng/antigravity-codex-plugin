@@ -674,10 +674,53 @@ def test_spawn_graceful_fallbacks_and_resolve_with_and_without_parent_link(
     assert bad_id.returncode != 0
 
 
+_PY39_STDLIB_FALLBACK = frozenset(
+    {
+        "__future__",
+        "argparse",
+        "ast",
+        "contextlib",
+        "datetime",
+        "errno",
+        "functools",
+        "hashlib",
+        "http",
+        "io",
+        "itertools",
+        "json",
+        "math",
+        "os",
+        "pathlib",
+        "re",
+        "shlex",
+        "shutil",
+        "signal",
+        "socket",
+        "stat",
+        "subprocess",
+        "sys",
+        "tempfile",
+        "textwrap",
+        "threading",
+        "time",
+        "typing",
+        "urllib",
+        "uuid",
+        "xml",
+    }
+)
+
+
+def _stdlib_module_names() -> frozenset[str]:
+    if sys.version_info >= (3, 10) and hasattr(sys, "stdlib_module_names"):
+        return frozenset(sys.stdlib_module_names)
+    return _PY39_STDLIB_FALLBACK
+
+
 def test_default_cache_root_respects_xdg_and_home_and_uses_stdlib_only(
     tmp_path: Path,
 ) -> None:
-    # Verify pure Python standard-library imports only
+    # Verify pure Python 3.9+ standard-library imports only
     tree = ast.parse(SCRIPT_PATH.read_text(encoding="utf-8"), filename=str(SCRIPT_PATH))
     imported_roots: set[str] = set()
     for node in ast.walk(tree):
@@ -686,8 +729,11 @@ def test_default_cache_root_respects_xdg_and_home_and_uses_stdlib_only(
                 imported_roots.add(alias.name.split(".")[0])
         elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
             imported_roots.add(node.module.split(".")[0])
-    non_stdlib = imported_roots - sys.stdlib_module_names
+    non_stdlib = imported_roots - _stdlib_module_names()
     assert not non_stdlib, f"Third-party imports forbidden in roundtable_ctl.py: {non_stdlib}"
+    assert not (imported_roots - _PY39_STDLIB_FALLBACK), (
+        f"Imports must also exist in Python 3.9 fallback set: {imported_roots - _PY39_STDLIB_FALLBACK}"
+    )
 
     # Verify default ~/.cache/codex-delegate when XDG_CACHE_HOME and CODEX_DELEGATE_CACHE_DIR unset
     fake_home = tmp_path / "home"
@@ -772,12 +818,220 @@ def test_roundtable_skill_md_encodes_bilingual_triggers_and_locked_protocol() ->
     assert "2" in body and "Backstage Cross-Check" in body
     assert "clarification" in body.lower() and "sign-off" in body.lower()
     assert "adversarial-review" in body and "--spec" in body and "--fresh" in body
+    assert re.search(r"adversarial-review\s+--fresh\s+--spec\s+\S+\s+--base\b", body), (
+        "SKILL.md must align `adversarial-review --fresh --spec <resolution_brief.md> --base <branch>`"
+    )
+    assert not re.search(r"--prompt(?!-file)\b", raw), "SKILL.md must not reference removed inline --prompt flag"
+    assert "Connect-Protocol-Version" not in raw and "CreateConversation" not in raw, (
+        "SKILL.md should delegate RPC wire details to roundtable_ctl.py spawn instead of restating headers"
+    )
+    assert len(frontmatter) <= 460, f"Frontmatter description should avoid synonym stuffing (got {len(frontmatter)} chars)"
 
     # Conciseness / anti-sprawl check
     non_empty_lines = [ln for ln in raw.splitlines() if ln.strip()]
     assert len(non_empty_lines) <= 160, (
         f"SKILL.md should stay concise and scannable (got {len(non_empty_lines)} non-empty lines)"
     )
+
+
+def test_show_conversation_id_update_autobind_rotated_new_topic_and_real_brief_cli_commands(
+    tmp_path: Path,
+) -> None:
+    import shlex
+    import stat
+
+    cache_dir = tmp_path / "cache"
+    expected_codex_run = (REPO_ROOT / "skills" / "codex-delegate" / "scripts" / "codex_run.py").resolve()
+
+    # 1. Fallback spawn leaves conversation_id=None; `show --roundtable-id <id> --conversation-id <cid>` works
+    sp1 = run_ctl(
+        "--cache-dir",
+        str(cache_dir),
+        "spawn",
+        "--roundtable-id",
+        "rt-show-bind",
+        "--topic",
+        "Initial Architecture Framing",
+        "--question",
+        "How should ledger recovery bind conversation IDs?",
+        env_overrides={"ANTIGRAVITY_CONVERSATION_ID": "parent-conv-10"},
+    )
+    assert sp1.returncode == 0, sp1.stderr
+
+    rt1_dir = cache_dir / "roundtables" / "rt-show-bind"
+    handoff_md = (rt1_dir / "handoff_brief.md").read_text(encoding="utf-8")
+    assert str(expected_codex_run) in handoff_md
+
+    show_bind = run_ctl(
+        "--cache-dir",
+        str(cache_dir),
+        "show",
+        "--roundtable-id",
+        "rt-show-bind",
+        "--conversation-id",
+        "child-conv-10",
+    )
+    assert show_bind.returncode == 0, show_bind.stderr
+
+    # Lookup via `show --conversation-id` without `--roundtable-id` also succeeds
+    show_by_conv = run_ctl(
+        "--cache-dir",
+        str(cache_dir),
+        "show",
+        "--conversation-id",
+        "child-conv-10",
+    )
+    assert show_by_conv.returncode == 0, show_by_conv.stderr
+    assert "rt-show-bind" in show_by_conv.stdout
+
+    # 2. Fallback spawn followed by `update` auto-binds $ANTIGRAVITY_CONVERSATION_ID when conversation_id is None,
+    # enabling post-/compact `show` without `--roundtable-id`
+    sp2 = run_ctl(
+        "--cache-dir",
+        str(cache_dir),
+        "spawn",
+        "--roundtable-id",
+        "rt-auto-bind",
+        "--topic",
+        "Fallback Auto Bind",
+        env_overrides={"ANTIGRAVITY_CONVERSATION_ID": "parent-conv-20"},
+    )
+    assert sp2.returncode == 0, sp2.stderr
+
+    up_auto = run_ctl(
+        "--cache-dir",
+        str(cache_dir),
+        "update",
+        "--roundtable-id",
+        "rt-auto-bind",
+        "--codex-thread-id",
+        "tid-r1",
+        "--increment-round",
+        "--add-input-tokens",
+        "50000",
+        env_overrides={"ANTIGRAVITY_CONVERSATION_ID": "child-conv-20"},
+    )
+    assert up_auto.returncode == 0, up_auto.stderr
+
+    post_compact_show = run_ctl(
+        "--cache-dir",
+        str(cache_dir),
+        "show",
+        env_overrides={"ANTIGRAVITY_CONVERSATION_ID": "child-conv-20"},
+    )
+    assert post_compact_show.returncode == 0, post_compact_show.stderr
+    assert "rt-auto-bind" in post_compact_show.stdout
+
+    # 3. `update --rotated --new-topic "<topic>"` updates topic and keeps pending_topic_shift cleared (no ROTATE_RECOMMENDED)
+    up_flag_shift = run_ctl(
+        "--cache-dir",
+        str(cache_dir),
+        "update",
+        "--roundtable-id",
+        "rt-auto-bind",
+        "--new-topic",
+        "Zero-copy IPC framing",
+    )
+    assert up_flag_shift.returncode == 0
+    assert "ROTATE_RECOMMENDED" in up_flag_shift.stdout
+
+    up_rotated_topic = run_ctl(
+        "--cache-dir",
+        str(cache_dir),
+        "update",
+        "--roundtable-id",
+        "rt-auto-bind",
+        "--codex-thread-id",
+        "tid-fresh-r2",
+        "--rotated",
+        "--new-topic",
+        "Zero-copy IPC framing",
+        "--add-input-tokens",
+        "12000",
+    )
+    assert up_rotated_topic.returncode == 0, up_rotated_topic.stderr
+    assert "ROTATE_RECOMMENDED" not in up_rotated_topic.stdout
+    ledger_rot = json.loads((cache_dir / "roundtables" / "rt-auto-bind" / "ledger.json").read_text(encoding="utf-8"))
+    assert ledger_rot["topic"] == "Zero-copy IPC framing"
+    assert not ledger_rot["pending_topic_shift"]
+    assert ledger_rot["rotate_recommended"] is False
+
+    # 4. `resolve` renders exact sibling codex_run.py path and `--base <base-branch>` guidance,
+    # and every CLI command printed in handoff_brief.md and resolution_brief.md runs cleanly!
+    res_resolve = run_ctl(
+        "--cache-dir",
+        str(cache_dir),
+        "resolve",
+        "--roundtable-id",
+        "rt-show-bind",
+        "--decision",
+        "Bind conversation ID automatically on update",
+    )
+    assert res_resolve.returncode == 0, res_resolve.stderr
+    assert str(expected_codex_run) in res_resolve.stdout
+    assert "--base <base-branch>" in res_resolve.stdout
+
+    res_brief_path = rt1_dir / "resolution_brief.md"
+    res_md = res_brief_path.read_text(encoding="utf-8")
+    assert str(expected_codex_run) in res_md
+    assert "--base <base-branch>" in res_md
+
+    # Set up a real temporary Git repo + fake Codex binary so extracted CLI commands run end-to-end
+    repo_dir = tmp_path / "mini_repo"
+    repo_dir.mkdir()
+    subprocess.run(["git", "init", "-b", "main"], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo_dir, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=repo_dir, check=True)
+    (repo_dir / "app.py").write_text("X = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo_dir, check=True, capture_output=True)
+
+    neutral_brief_file = tmp_path / "neutral_brief.md"
+    neutral_brief_file.write_text("Evaluate neutral framing.\n", encoding="utf-8")
+
+    fake_codex = tmp_path / "fake_codex"
+    fake_codex.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        "argv = sys.argv[1:]\n"
+        "if '-o' in argv:\n"
+        "    Path(argv[argv.index('-o') + 1]).write_text('Verdict: PASS\\n', encoding='utf-8')\n"
+        "print(json.dumps({'type': 'thread.started', 'thread_id': '0195f3a0-1111-7222-8333-444455556666'}))\n"
+        "print(json.dumps({'type': 'turn.completed', 'usage': {'input_tokens': 10, 'output_tokens': 5}}))\n",
+        encoding="utf-8",
+    )
+    fake_codex.chmod(fake_codex.stat().st_mode | stat.S_IXUSR)
+
+    cmd_pattern = re.compile(r"`(python3\s+[^`]+)`")
+    extracted_cmds = cmd_pattern.findall(handoff_md) + cmd_pattern.findall(res_md)
+    assert len(extracted_cmds) >= 4, f"Expected runnable python3 commands in briefs, got {extracted_cmds}"
+
+    exec_env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": str(tmp_path),
+        "CODEX_BIN": str(fake_codex),
+        "CODEX_DELEGATE_CACHE_DIR": str(cache_dir),
+        "ANTIGRAVITY_CONVERSATION_ID": "child-conv-10",
+    }
+    for raw_cmd in extracted_cmds:
+        concrete_cmd = (
+            raw_cmd.replace("$ANTIGRAVITY_CONVERSATION_ID", "child-conv-10")
+            .replace("<repo_root>", str(repo_dir))
+            .replace("<neutral_brief.md>", str(neutral_brief_file))
+            .replace("<base-branch>", "main")
+        )
+        argv_tokens = [sys.executable if idx == 0 else tok for idx, tok in enumerate(shlex.split(concrete_cmd))]
+        proc_res = subprocess.run(
+            argv_tokens,
+            cwd=repo_dir,
+            env=exec_env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert proc_res.returncode == 0, f"Brief command failed: {raw_cmd!r}\nstderr: {proc_res.stderr}"
+
 
 
 

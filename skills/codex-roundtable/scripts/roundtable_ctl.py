@@ -17,6 +17,8 @@ from typing import Any
 
 DEFAULT_TOKEN_THRESHOLD = 1_000_000
 VALID_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+SELF_SCRIPT_PATH = Path(__file__).resolve()
+CODEX_RUN_PATH = SELF_SCRIPT_PATH.parents[2] / "codex-delegate" / "scripts" / "codex_run.py"
 
 
 def utc_now_iso() -> str:
@@ -297,8 +299,12 @@ def cmd_init(args: argparse.Namespace, cache_root: Path) -> int:
 
 def cmd_show(args: argparse.Namespace, cache_root: Path) -> int:
     target_id = args.roundtable_id or args.roundtable_id_pos
-    rt_dir = resolve_existing_roundtable_dir(cache_root, target_id)
+    explicit_conv = (args.conversation_id or "").strip() or None
+    rt_dir = resolve_existing_roundtable_dir(cache_root, target_id, fallback_conv_id=explicit_conv)
     ledger = load_ledger(rt_dir)
+    if explicit_conv and ledger.get("conversation_id") != explicit_conv:
+        ledger["conversation_id"] = explicit_conv
+        save_ledger(rt_dir, ledger)
     if args.json:
         print(json.dumps(ledger, indent=2, ensure_ascii=False))
         return 0
@@ -333,6 +339,10 @@ def cmd_update(args: argparse.Namespace, cache_root: Path) -> int:
         ledger["topic"] = args.topic.strip()
     if args.conversation_id is not None:
         ledger["conversation_id"] = args.conversation_id.strip() or None
+    elif ledger.get("conversation_id") is None:
+        env_conv = os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "").strip()
+        if env_conv and env_conv != ledger.get("parent_conversation_id"):
+            ledger["conversation_id"] = env_conv
     if args.parent_conversation_id is not None:
         ledger["parent_conversation_id"] = args.parent_conversation_id.strip() or None
 
@@ -371,8 +381,9 @@ def cmd_update(args: argparse.Namespace, cache_root: Path) -> int:
         if isinstance(args.new_topic, str) and args.new_topic.strip():
             shift_label = args.new_topic.strip()
             ledger["topic"] = shift_label
-            ledger["pending_topic_shift"] = shift_label
-        else:
+            if not args.rotated:
+                ledger["pending_topic_shift"] = shift_label
+        elif not args.rotated:
             ledger["pending_topic_shift"] = "major topic shift"
 
     # Bucket 1: Verified Facts
@@ -491,8 +502,10 @@ def render_handoff_brief(
     evidence_items: list[str],
     scope_items: list[str],
     cache_root: Path,
+    custom_cache: bool = False,
 ) -> str:
     parent_id = ledger.get("parent_conversation_id") or "none"
+    cache_flag = f" --cache-dir {cache_root}" if custom_cache else ""
     default_scope = [
         "Strict read-only deliberation: do not edit repository files, submit compute jobs, or touch sealed splits until settled and explicitly authorized.",
     ]
@@ -518,9 +531,9 @@ def render_handoff_brief(
         "",
         "## Protocol Bootstrap",
         "1. Activate the `codex-roundtable` skill and match the user's conversation language.",
-        f"2. Recover ledger state via `roundtable_ctl.py show --roundtable-id {ledger['roundtable_id']}` and bind `--conversation-id \"$ANTIGRAVITY_CONVERSATION_ID\"`.",
-        "3. Frame Round 1 as an unbiased `Neutral Brief` via `codex_run.py start` while investigating primary sources independently in parallel.",
-        f"4. When settled, run `roundtable_ctl.py resolve --roundtable-id {ledger['roundtable_id']}` to emit `resolution_brief.md` and return to the parent Conversation.",
+        f'2. Recover ledger state and bind this Conversation: `python3 {SELF_SCRIPT_PATH}{cache_flag} show --roundtable-id {ledger["roundtable_id"]} --conversation-id "$ANTIGRAVITY_CONVERSATION_ID"`',
+        f"3. Frame Round 1 as an unbiased `Neutral Brief` via `python3 {CODEX_RUN_PATH} start --cwd <repo_root> --prompt-file <neutral_brief.md>` while investigating primary sources independently in parallel.",
+        f"4. When settled, run `python3 {SELF_SCRIPT_PATH}{cache_flag} resolve --roundtable-id {ledger['roundtable_id']}` to emit `resolution_brief.md` and return to the parent Conversation.",
         "",
     ]
     return "\n".join(lines)
@@ -544,9 +557,9 @@ def render_handoff_prompt(
     return (
         f"Run a three-way roundtable (`codex-roundtable`) on: {topic}.{parent_note}\n"
         f"Read the self-contained Handoff Brief at `{brief_path}` and attach to Roundtable Ledger "
-        f"`{roundtable_id}` (`roundtable_ctl.py{cache_flag} show --roundtable-id {roundtable_id}`). "
+        f'`{roundtable_id}` (`python3 {SELF_SCRIPT_PATH}{cache_flag} show --roundtable-id {roundtable_id} --conversation-id "$ANTIGRAVITY_CONVERSATION_ID"`). '
         f"Follow strict read-only dual investigation with an unbiased Neutral Brief, evidence-gated "
-        f"Backstage Cross-Check, and conclude with `roundtable_ctl.py{cache_flag} resolve --roundtable-id {roundtable_id}`."
+        f"Backstage Cross-Check, and conclude with `python3 {SELF_SCRIPT_PATH}{cache_flag} resolve --roundtable-id {roundtable_id}`."
     )
 
 
@@ -597,6 +610,11 @@ def cmd_spawn(args: argparse.Namespace, cache_root: Path) -> int:
         question_parts.append(Path(args.context_file).read_text(encoding="utf-8").strip())
     question_text = "\n\n".join(p for p in question_parts if p)
 
+    custom_cache = bool(
+        getattr(args, "sub_cache_dir", None)
+        or getattr(args, "top_cache_dir", None)
+        or os.environ.get("CODEX_DELEGATE_CACHE_DIR", "").strip()
+    )
     brief_path = rt_dir / "handoff_brief.md"
     brief_content = render_handoff_brief(
         ledger=ledger,
@@ -604,6 +622,7 @@ def cmd_spawn(args: argparse.Namespace, cache_root: Path) -> int:
         evidence_items=clean_items(args.evidence),
         scope_items=clean_items(args.scope),
         cache_root=cache_root,
+        custom_cache=custom_cache,
     )
     atomic_write_text(brief_path, brief_content)
     if args.brief_out:
@@ -613,11 +632,6 @@ def cmd_spawn(args: argparse.Namespace, cache_root: Path) -> int:
     save_ledger(rt_dir, ledger)
 
     title = (args.title or f"Roundtable: {ledger['topic']}").strip()
-    custom_cache = bool(
-        getattr(args, "sub_cache_dir", None)
-        or getattr(args, "top_cache_dir", None)
-        or os.environ.get("CODEX_DELEGATE_CACHE_DIR", "").strip()
-    )
     handoff_prompt = render_handoff_prompt(
         roundtable_id=rt_id,
         topic=ledger["topic"],
@@ -761,7 +775,7 @@ def render_resolution_brief(
     scope = ledger.get("affected_scope") or []
     mandatory_review = (
         f"Mandatory post-implementation check in a brand-new `--fresh` Codex Thread: "
-        f"`codex_run.py adversarial-review --fresh --spec {brief_path}`"
+        f"`python3 {CODEX_RUN_PATH} adversarial-review --fresh --spec {brief_path} --base <base-branch>`"
     )
     verify_items = append_unique(ledger.get("verification_criteria") or [], [mandatory_review])
 
@@ -857,7 +871,7 @@ def cmd_resolve(args: argparse.Namespace, cache_root: Path) -> int:
     )
     exec_cmd = (
         f"Execute the settled Resolution Brief at {brief_path} "
-        f"and verify the diff in a --fresh Codex Thread via `codex_run.py adversarial-review --fresh --spec {brief_path}`."
+        f"and verify the diff in a --fresh Codex Thread via `python3 {CODEX_RUN_PATH} adversarial-review --fresh --spec {brief_path} --base <base-branch>`."
     )
 
     if args.json:
@@ -922,6 +936,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_show = subparsers.add_parser("show", parents=[common], help="Show compact Roundtable Ledger state")
     p_show.add_argument("roundtable_id_pos", nargs="?", default=None)
     p_show.add_argument("--roundtable-id", "--id", dest="roundtable_id", default=None)
+    p_show.add_argument("--conversation-id", default=None)
     p_show.set_defaults(handler=cmd_show)
 
     p_update = subparsers.add_parser("update", parents=[common], help="Update Roundtable Ledger buckets and metadata")
