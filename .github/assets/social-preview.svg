@@ -1,0 +1,132 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="640" viewBox="0 0 1280 640" fill="none" role="img" aria-label="codex-delegate social preview">
+  <defs>
+    <pattern id="spGrid" width="28" height="28" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1.2" fill="#30363D" fill-opacity="0.55"/>
+    </pattern>
+    <radialGradient id="spCyan" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(1020 120) rotate(145) scale(640 420)">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="spGreen" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(220 560) rotate(-25) scale(480 280)">
+      <stop offset="0%" stop-color="#34D399" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#34D399" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+
+  <rect width="1280" height="640" fill="#0D1117"/>
+  <rect width="1280" height="640" fill="url(#spGrid)"/>
+  <rect width="1280" height="640" fill="url(#spCyan)"/>
+  <rect width="1280" height="640" fill="url(#spGreen)"/>
+  <rect x="0" y="0" width="1280" height="6" fill="#38BDF8"/>
+
+  <!-- Left brand column -->
+  
+  <g transform="translate(64, 72) scale(0.52)">
+    <defs>
+      <linearGradient id="splogo_bg" x1="28" y1="28" x2="228" y2="228" gradientUnits="userSpaceOnUse">
+        <stop offset="0%" stop-color="#172234"/>
+        <stop offset="55%" stop-color="#0D1422"/>
+        <stop offset="100%" stop-color="#090D16"/>
+      </linearGradient>
+      <linearGradient id="splogo_rim" x1="28" y1="28" x2="228" y2="228" gradientUnits="userSpaceOnUse">
+        <stop offset="0%" stop-color="#60A5FA" stop-opacity="0.7"/>
+        <stop offset="50%" stop-color="#38BDF8" stop-opacity="0.35"/>
+        <stop offset="100%" stop-color="#34D399" stop-opacity="0.6"/>
+      </linearGradient>
+      <linearGradient id="splogo_chev" x1="66" y1="90" x2="122" y2="168" gradientUnits="userSpaceOnUse">
+        <stop offset="0%" stop-color="#7DD3FC"/>
+        <stop offset="100%" stop-color="#0EA5E9"/>
+      </linearGradient>
+      <linearGradient id="splogo_track" x1="112" y1="128" x2="188" y2="128" gradientUnits="userSpaceOnUse">
+        <stop offset="0%" stop-color="#38BDF8"/>
+        <stop offset="100%" stop-color="#34D399"/>
+      </linearGradient>
+    </defs>
+    <rect x="28" y="28" width="200" height="200" rx="46" fill="url(#splogo_bg)"/>
+    <rect x="29.5" y="29.5" width="197" height="197" rx="44.5" stroke="url(#splogo_rim)" stroke-width="3"/>
+    <path d="M68 92L104 128L68 164" stroke="url(#splogo_chev)" stroke-width="14" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M104 128H146" stroke="#38BDF8" stroke-opacity="0.55" stroke-width="5" stroke-linecap="round"/>
+    <path d="M146 128C156 128 160 96 176 96" stroke="#7DD3FC" stroke-width="5.5" stroke-linecap="round"/>
+    <path d="M146 128C156 128 160 160 176 160" stroke="url(#splogo_track)" stroke-width="5.5" stroke-linecap="round"/>
+    <path d="M176 96V160" stroke="#94A3B8" stroke-opacity="0.40" stroke-width="3.5" stroke-dasharray="4 6" stroke-linecap="round"/>
+    <circle cx="146" cy="128" r="15" fill="#38BDF8" fill-opacity="0.16"/>
+    <circle cx="176" cy="96" r="15" fill="#F8FAFC" fill-opacity="0.12"/>
+    <circle cx="176" cy="160" r="15" fill="#34D399" fill-opacity="0.16"/>
+    <circle cx="146" cy="128" r="8.5" fill="#38BDF8" stroke="#0D1422" stroke-width="3"/>
+    <circle cx="176" cy="96" r="8.5" fill="#F8FAFC" stroke="#0D1422" stroke-width="3"/>
+    <circle cx="176" cy="160" r="8.5" fill="#34D399" stroke="#0D1422" stroke-width="3"/>
+  </g>
+
+  <rect x="214" y="88" width="276" height="34" rx="17" fill="#0C2233" stroke="#1E4B6E" stroke-width="1.2"/>
+  <circle cx="234" cy="105" r="5" fill="#38BDF8"/>
+  <text x="249" y="110.5" fill="#38BDF8" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Ubuntu Mono', 'Noto Sans Mono', monospace" font-size="14" font-weight="700">ANTIGRAVITY PLUGIN · v0.1.0</text>
+
+  <text x="214" y="182" fill="#F0F6FC" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Ubuntu', 'Liberation Sans', sans-serif" font-size="56" font-weight="800" letter-spacing="-1.6">codex-delegate</text>
+
+  <text x="76" y="274" fill="#94A3B8" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Ubuntu', 'Liberation Sans', sans-serif" font-size="25" font-weight="500">Timeout-free Codex CLI delegation,</text>
+  <text x="76" y="312" fill="#94A3B8" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Ubuntu', 'Liberation Sans', sans-serif" font-size="25" font-weight="500">isolated Git worktree edits, and</text>
+  <text x="76" y="350" fill="#94A3B8" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Ubuntu', 'Liberation Sans', sans-serif" font-size="25" font-weight="500">evidence-gated three-way roundtables.</text>
+
+  <!-- Three high-legibility pills -->
+  <g transform="translate(76, 398)">
+    <rect x="0" y="0" width="224" height="44" rx="10" fill="#131922" stroke="#1E4B6E" stroke-width="1.2"/>
+    <circle cx="20" cy="22" r="5" fill="#38BDF8"/>
+    <text x="36" y="28" fill="#F0F6FC" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Ubuntu', 'Liberation Sans', sans-serif" font-size="17" font-weight="700">No 3-Min Timeout</text>
+
+    <rect x="240" y="0" width="232" height="44" rx="10" fill="#131922" stroke="#5C4314" stroke-width="1.2"/>
+    <circle cx="260" cy="22" r="5" fill="#FBBF24"/>
+    <text x="276" y="28" fill="#F0F6FC" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Ubuntu', 'Liberation Sans', sans-serif" font-size="17" font-weight="700">Isolated Worktrees</text>
+
+    <rect x="0" y="60" width="256" height="44" rx="10" fill="#131922" stroke="#1A5344" stroke-width="1.2"/>
+    <circle cx="20" cy="82" r="5" fill="#34D399"/>
+    <text x="36" y="88" fill="#F0F6FC" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Ubuntu', 'Liberation Sans', sans-serif" font-size="17" font-weight="700">3-Way Roundtable</text>
+
+    <rect x="272" y="60" width="200" height="44" rx="10" fill="#131922" stroke="#334155" stroke-width="1.2"/>
+    <circle cx="292" cy="82" r="5" fill="#A78BFA"/>
+    <text x="308" y="88" fill="#F0F6FC" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Ubuntu', 'Liberation Sans', sans-serif" font-size="17" font-weight="700">--fresh Review</text>
+  </g>
+
+  <text x="76" y="576" fill="#64748B" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Ubuntu Mono', 'Noto Sans Mono', monospace" font-size="16">github.com/yss-off/antigravity-codex-plugin · Python stdlib · MIT</text>
+
+  <!-- Right large telemetry card -->
+  <g transform="translate(694, 96)">
+    <rect x="0" y="0" width="516" height="448" rx="18" fill="#131922" stroke="#334155" stroke-width="1.5"/>
+    <circle cx="26" cy="28" r="6" fill="#F87171"/>
+    <circle cx="46" cy="28" r="6" fill="#FBBF24"/>
+    <circle cx="66" cy="28" r="6" fill="#34D399"/>
+    <text x="90" y="33" fill="#64748B" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Ubuntu Mono', 'Noto Sans Mono', monospace" font-size="14" font-weight="600">CODEX EXECUTION TELEMETRY</text>
+    <line x1="0" y1="54" x2="516" y2="54" stroke="#263244" stroke-width="1.2"/>
+
+    <!-- Sync MCP row -->
+    <rect x="26" y="78" width="464" height="92" rx="12" fill="#161E29" stroke="#60242D" stroke-width="1.2"/>
+    <text x="44" y="110" fill="#64748B" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Ubuntu Mono', 'Noto Sans Mono', monospace" font-size="15" font-weight="700">SYNC MCP CALL</text>
+    <rect x="316" y="90" width="156" height="30" rx="8" fill="#2D1418" stroke="#60242D" stroke-width="1.2"/>
+    <text x="394" y="110" text-anchor="middle" fill="#F87171" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Ubuntu Mono', 'Noto Sans Mono', monospace" font-size="14" font-weight="700">03:00 KILLED</text>
+    <rect x="44" y="138" width="428" height="12" rx="6" fill="#0B1017"/>
+    <rect x="44" y="138" width="150" height="12" rx="6" fill="#F87171"/>
+    <line x1="194" y1="132" x2="194" y2="156" stroke="#F87171" stroke-width="3"/>
+
+    <!-- codex-delegate row -->
+    <rect x="26" y="190" width="464" height="114" rx="12" fill="#161E29" stroke="#1A5344" stroke-width="1.5"/>
+    <text x="44" y="222" fill="#F0F6FC" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Ubuntu Mono', 'Noto Sans Mono', monospace" font-size="15" font-weight="700">codex-delegate · xhigh</text>
+    <rect x="316" y="202" width="156" height="30" rx="8" fill="#0B2922" stroke="#1A5344" stroke-width="1.2"/>
+    <text x="394" y="222" text-anchor="middle" fill="#34D399" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Ubuntu Mono', 'Noto Sans Mono', monospace" font-size="14" font-weight="700">08:42 PASSED</text>
+    <rect x="44" y="248" width="428" height="12" rx="6" fill="#34D399"/>
+    <text x="44" y="286" fill="#94A3B8" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Ubuntu Mono', 'Noto Sans Mono', monospace" font-size="13.5">independent pgrp · reactive wake · ≤ 8 KB</text>
+
+    <!-- Bottom 3 metric tiles -->
+    <g transform="translate(26, 326)">
+      <rect x="0" y="0" width="146" height="94" rx="11" fill="#161E29" stroke="#263244" stroke-width="1.2"/>
+      <text x="16" y="34" fill="#64748B" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Ubuntu Mono', 'Noto Sans Mono', monospace" font-size="12" font-weight="700">SANDBOX</text>
+      <text x="16" y="68" fill="#38BDF8" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Ubuntu Mono', 'Noto Sans Mono', monospace" font-size="18" font-weight="700">read-only</text>
+
+      <rect x="159" y="0" width="146" height="94" rx="11" fill="#161E29" stroke="#263244" stroke-width="1.2"/>
+      <text x="175" y="34" fill="#64748B" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Ubuntu Mono', 'Noto Sans Mono', monospace" font-size="12" font-weight="700">WRITE</text>
+      <text x="175" y="68" fill="#FBBF24" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Ubuntu Mono', 'Noto Sans Mono', monospace" font-size="18" font-weight="700">worktree</text>
+
+      <rect x="318" y="0" width="146" height="94" rx="11" fill="#161E29" stroke="#263244" stroke-width="1.2"/>
+      <text x="334" y="34" fill="#64748B" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Ubuntu Mono', 'Noto Sans Mono', monospace" font-size="12" font-weight="700">REVIEW</text>
+      <text x="334" y="68" fill="#34D399" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Ubuntu Mono', 'Noto Sans Mono', monospace" font-size="18" font-weight="700">--fresh</text>
+    </g>
+  </g>
+</svg>

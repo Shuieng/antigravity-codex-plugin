@@ -1,158 +1,151 @@
-<p align="center">
-  <img src="assets/logo.svg" alt="codex-delegate logo" width="96" height="96">
-</p>
+<div align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/hero-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset=".github/assets/hero-light.svg">
+    <img src=".github/assets/hero-light.svg" alt="codex-delegate hero banner" width="100%">
+  </picture>
 
-<h1 align="center">codex-delegate</h1>
+  <br><br>
 
-<p align="center">
-  <strong>Zero-dependency Antigravity plugin for asynchronous Codex CLI delegation, isolated Git worktree mutations, spec-grounded adversarial reviews, and evidence-gated three-way roundtables—without synchronous 3-minute MCP timeouts.</strong>
-</p>
+  <p>
+    <a href="https://github.com/yss-off/antigravity-codex-plugin/actions/workflows/test.yml"><img src="https://img.shields.io/github/actions/workflow/status/yss-off/antigravity-codex-plugin/test.yml?branch=main&style=flat-square&label=tests" alt="Tests"></a>
+    <a href="https://github.com/yss-off/antigravity-codex-plugin/releases"><img src="https://img.shields.io/github/v/release/yss-off/antigravity-codex-plugin?style=flat-square&color=0ea5e9&label=release" alt="Release"></a>
+    <img src="https://img.shields.io/badge/python-3.9%2B%20stdlib--only-10b981?style=flat-square" alt="Python 3.9+ stdlib only">
+    <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-64748b?style=flat-square" alt="MIT License"></a>
+  </p>
 
-<p align="center">
-  English | <a href="README.zh-CN.md">简体中文</a>
-</p>
-
----
-
-## Why `codex-delegate`?
-
-Running OpenAI Codex inside an interactive host environment exposes two structural bottlenecks—an infrastructure timeout wall and multi-agent deliberation failure modes:
-
-1. **Breaking the 3-Minute Synchronous MCP Wall**:
-   - External MCP tool calls enforce a hard **3-minute synchronous timeout**, abruptly killing `high`/`xhigh` architectural audits, deep debugging runs, and multi-turn `Codex Thread` investigations while streaming noisy raw events into the host `Conversation`.
-   - `codex-delegate` replaces synchronous MCP execution with a zero-dependency background CLI runner (`codex_run.py`). Runs execute in dedicated process groups (`start_new_session`) with **no artificial default timeout**, persist raw JSONL streams and stderr logs in `~/.cache/codex-delegate/`, and wake the `Conversation` reactively with a compact output envelope (inline when $\le$ 8 KB; structured head/tail preview + `last_message.md` path when larger).
-2. **Fixing Multi-Agent Roundtable Failure Modes (`codex-roundtable`)**:
-   - Unstructured multi-turn AI debates suffer from mid-session prompt anchoring, defensive "no-script" gags used to dodge timeouts, sycophantic right-to-wrong flips, moderator self-preference bias, context-compaction amnesia, fragile manual HTTP session creation, and co-author confirmation bias during code review.
-   - `codex-roundtable` enforces an evidence-gated deliberation protocol backed by `roundtable_ctl.py`:
-     - **Blind Parallel `Neutral Brief`s**: Opening questions and every new mid-session sub-topic are framed without steering or hypotheses while Codex is explicitly free to run read-only verification scripts.
-     - **Evidence-Gated `Backstage Cross-Check`**: Factual discrepancies are vetted backstage in **1 round by default** (hard-capped at **2 rounds** strictly when Round 1 produces new script measurements or newly discovered code evidence).
-     - **Anti-Sycophancy & Neutral Clerk Synthesis**: Responses adapt to the user's conversation language, preserve Codex's core claims alongside raw `last_message.md` paths, and tag every joint recommendation as `[Grounded: <file:line or measurement>]` or `[Hypothesis: <cheapest check to falsify>]`.
-     - **Three-Bucket `Roundtable Ledger` & Thread Rotation**: Persists `Verified Facts`, `Falsifiable Technical Claims`, and `Normative Trade-offs & Locked Decisions` on disk so `/compact` never causes amnesia, and rotates `Codex Thread`s cleanly across major topic shifts or ~1M input tokens.
-     - **Dedicated `Conversation` Spawner & `Resolution Brief` Return Path**: Spawns dedicated roundtable sessions via `ConversationService` (with automatic copy-paste handoff fallback) and emits a settled `Resolution Brief` with a clickable `conversation://` return link.
-     - **Mandatory `--fresh` Post-Implementation Review**: Audits implementation diffs in a brand-new `Codex Thread` against the `Resolution Brief` so co-design confirmation bias cannot hide gaps or regressions.
+  <p>
+    <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a>
+    &nbsp;&nbsp;|&nbsp;&nbsp;
+    <a href="#quick-start">Quick Start</a> ·
+    <a href="#why-codex-delegate">Why</a> ·
+    <a href="#how-it-works">Workflow</a> ·
+    <a href="#architecture">Architecture</a> ·
+    <a href="#cli-reference">CLI Reference</a>
+  </p>
+</div>
 
 ---
 
-## Architecture & Features
+## Quick Start
 
-```mermaid
-flowchart LR
-    subgraph Host["Antigravity Host Conversation"]
-        Rule["rules/AGENTS.md (<= 3-line Router)"]
-        DelSkill["Skill: codex-delegate"]
-        RtSkill["Skill: codex-roundtable"]
-    end
-
-    subgraph Runner["Asynchronous CLI Companion (Python Stdlib)"]
-        CRun["codex_run.py (Process Group + Stdin Pipe)"]
-        RCtl["roundtable_ctl.py (Ledger + Spawner)"]
-    end
-
-    subgraph Storage["External Cache (~/.cache/codex-delegate)"]
-        RunCache["runs/<run_id>/ (meta.json, events.jsonl, last_message.md)"]
-        WT["Isolated Git Worktrees (--write default)"]
-        Ledger["roundtables/<id>/ (ledger.json, handoff_brief.md, resolution_brief.md)"]
-    end
-
-    Codex["Local Codex CLI (@openai/codex)"]
-    ConvRPC["ConversationService (Dedicated Session)"]
-
-    Rule --> DelSkill & RtSkill
-    DelSkill --> CRun
-    RtSkill --> CRun & RCtl
-    CRun -->|"read-only default / worktree write"| Codex
-    CRun --> RunCache & WT
-    RCtl --> Ledger
-    RCtl -. "CreateConversation / fallback" .-> ConvRPC
-```
-
-### Packaged Components
-
-| Component | Path | Purpose |
-| :--- | :--- | :--- |
-| **Plugin Manifest** | `plugin.json` | Registers `codex-delegate` (`customization://codex-delegate`) with bilingual trigger skills and suggested prompts. |
-| **Routing Rule** | `rules/AGENTS.md` | Ultra-thin ($\le$ 3 non-empty lines, zero frontmatter) rule steering Codex tasks away from 3-minute synchronous MCP tools. |
-| **Delegation Skill & Runner** | `skills/codex-delegate/` | Model-invoked skill + `scripts/codex_run.py` for async `Codex Thread` lifecycle, isolated worktree edits, and diff reviews. |
-| **Roundtable Skill & Controller** | `skills/codex-roundtable/` | Model-invoked skill + `scripts/roundtable_ctl.py` for Three-Bucket `Roundtable Ledger` state, session spawning, and `Resolution Brief`s. |
-
----
-
-## Prerequisites
-
-- **OpenAI Codex CLI** (`@openai/codex`) installed and authenticated (`codex --version`).
-  - `codex_run.py` resolves the executable in strict priority order: `$CODEX_BIN` $\rightarrow$ `~/.local/bin/codex` (preserving local proxy wrappers such as `clash-proxy.env` when present) $\rightarrow$ newest version-managed NVM `@openai/codex` binary $\rightarrow$ system `PATH`.
-- **Python 3.9+** (uses Python's standard library exclusively—zero `pip` runtime dependencies).
-- **Git** (required for repository context, `review` / `adversarial-review`, and isolated worktree `--write` runs).
-
----
-
-## Quick Install & Rollback
-
-### Option A: One-Command Install from GitHub (`agy` CLI)
+Install directly from GitHub in one command:
 
 ```bash
 agy plugin install https://github.com/yss-off/antigravity-codex-plugin
 ```
 
-### Option B: Clean Runtime Copy & Standalone Skill Backup (`install_local.sh`)
-
-Use `install_local.sh` if you want only runtime assets copied into `~/.gemini/config/plugins/codex-delegate` (no `.git`, `tests`, or `docs`), automatic backup/restore of pre-existing standalone `codex-roundtable` / `codex-delegate` skills, or symlink-based live plugin development:
-
-```bash
-git clone https://github.com/yss-off/antigravity-codex-plugin.git
-cd antigravity-codex-plugin
-
-# Recommended (default): copy standalone runtime assets into ~/.gemini/config/plugins/codex-delegate
-# Works across both Antigravity App/IDE and `agy` CLI, and stays intact even if this clone moves or is deleted
-./scripts/install_local.sh install
-
-# Developer live-edit mode: symlink runtime assets directly to this checkout
-./scripts/install_local.sh install --link
-
-# Inspect install mode (copy vs link), runtime assets, and backup status (human-readable or --json)
-./scripts/install_local.sh status
-./scripts/install_local.sh status --json
-```
-
-Once installed, verify the plugin inside Antigravity at `customization://codex-delegate`, and check local Codex CLI readiness:
+Verify the plugin inside Antigravity at `customization://codex-delegate` and run a one-shot Codex CLI preflight:
 
 ```bash
 python3 ~/.gemini/config/plugins/codex-delegate/skills/codex-delegate/scripts/codex_run.py status
 ```
 
-### Clean Uninstall & Automatic Standalone Skill Restore
+Then invoke it naturally inside any Antigravity `Conversation`:
+
+| What you want | Example prompt in Antigravity |
+| :--- | :--- |
+| **Deep background audit** | *"Delegate a read-only `xhigh` architecture audit of this module to Codex."* |
+| **Safe isolated code edits** | *"Ask Codex to refactor the retry loop in an isolated Git worktree so I can review the diff first."* |
+| **Three-way roundtable** | *"Start a three-way roundtable with Codex to compare our caching designs."* |
+| **Unbiased post-edit review** | *"Run a fresh adversarial review on my uncommitted changes against the spec."* |
+
+<details>
+<summary><b>Alternative: Clean runtime copy, developer <code>--link</code> mode, &amp; rollback (<code>install_local.sh</code>)</b></summary>
+
+<br>
+
+Use `scripts/install_local.sh` if you prefer copying only clean runtime assets (`plugin.json`, `README.md`, `assets`, `rules`, `skills`, with `__pycache__` stripped) into `~/.gemini/config/plugins/codex-delegate`, automatic backup/restore of pre-existing standalone `codex-roundtable` / `codex-delegate` skills, or symlink-based live development:
 
 ```bash
-# If installed via install_local.sh (removes ~/.gemini/config/plugins/codex-delegate and restores
-# any backed-up standalone codex-roundtable / codex-delegate skills from ~/.cache/codex-delegate/backup/):
-./scripts/install_local.sh uninstall
+git clone https://github.com/yss-off/antigravity-codex-plugin.git
+cd antigravity-codex-plugin
 
-# If installed directly via `agy plugin install`:
-agy plugin uninstall codex-delegate
+# Default: standalone runtime copy (compatible with both Antigravity App/IDE and `agy` CLI)
+./scripts/install_local.sh install
+
+# Optional developer mode: live symlinks into this checkout
+./scripts/install_local.sh install --link
+
+# Inspect install mode (copy vs link), runtime assets, and backup state
+./scripts/install_local.sh status
+./scripts/install_local.sh status --json
+
+# Clean uninstall & automatic restore of backed-up standalone skills
+./scripts/install_local.sh uninstall
 ```
 
-> [!TIP]
-> Custom paths are supported via `GEMINI_CONFIG_DIR` (defaults to `$HOME/.gemini/config`) and `CODEX_DELEGATE_CACHE_DIR` (defaults to `${XDG_CACHE_HOME:-$HOME/.cache}/codex-delegate`). Default `install` copies only runtime assets (`plugin.json`, `README.md`, `assets`, `rules`, `skills`) with `__pycache__` stripped—`.git`, `tests`, `docs`, `scripts`, and `.scratch` never pollute the Antigravity plugins directory, and `agy plugin list` discovers all bundled skills and rules cleanly.
+*(If installed directly via `agy plugin install`, uninstall with `agy plugin uninstall codex-delegate`. Custom paths are supported via `GEMINI_CONFIG_DIR` and `CODEX_DELEGATE_CACHE_DIR`.)*
+
+</details>
 
 ---
 
-## CLI Subcommands
+## Why `codex-delegate`?
 
-### 1. Delegation Runner (`skills/codex-delegate/scripts/codex_run.py`)
+Running Codex synchronously through external MCP tools hits a hard **3-minute timeout wall** and leaves multi-agent design discussions vulnerable to prompt anchoring, sycophancy, and self-review bias.
 
-| Subcommand | Default Sandbox | Description |
+| Bottleneck | Without `codex-delegate` | With `codex-delegate` |
+| :--- | :--- | :--- |
+| **Long audits & debugging** | Hard-killed at 3:00; raw streams flood your `Conversation` | Unbounded async process groups (`start_new_session`); compact ≤ 8 KB reactive envelope |
+| **Delegated code edits** | Mutates your active working tree directly | `--write` defaults to an isolated temporary Git worktree; audit diff before applying |
+| **Multi-agent debates** | Prompt anchoring, polite flips, and endless loops | Blind `Neutral Brief` + evidence-gated `Backstage Cross-Check` (hard cap: 2 rounds) |
+| **Context compaction** | `/compact` wipes prior facts & agreements | Disk-backed Three-Bucket `Roundtable Ledger` + clean `Codex Thread` rotation at ≥ 1M tokens |
+| **Post-edit review** | Co-design thread validates its own assumptions | Mandatory `adversarial-review --fresh` in a brand-new `Codex Thread` against the `Resolution Brief` |
+
+---
+
+## How It Works
+
+<div align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/workflow-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset=".github/assets/workflow-light.svg">
+    <img src=".github/assets/workflow-light.svg" alt="codex-delegate and codex-roundtable workflow showcase" width="100%">
+  </picture>
+</div>
+
+---
+
+## Architecture
+
+<div align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/architecture-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset=".github/assets/architecture-light.svg">
+    <img src=".github/assets/architecture-light.svg" alt="codex-delegate system architecture diagram" width="100%">
+  </picture>
+</div>
+
+| Component | Path | Responsibility |
+| :--- | :--- | :--- |
+| **Plugin Manifest** | `plugin.json` | Registers `codex-delegate` (`customization://codex-delegate`), metadata, and starter prompts. |
+| **Routing Rule** | `rules/AGENTS.md` | Ultra-thin (≤ 3 non-empty lines, zero frontmatter) rule steering Codex tasks off 3-minute sync MCP. |
+| **Delegation Skill & Runner** | `skills/codex-delegate/` | Async `Codex Thread` lifecycle, isolated worktree writes, and diff reviews via `scripts/codex_run.py`. |
+| **Roundtable Skill & Controller** | `skills/codex-roundtable/` | Three-Bucket `Roundtable Ledger`, session spawning, and `Resolution Brief`s via `scripts/roundtable_ctl.py`. |
+
+---
+
+## CLI Reference
+
+<details>
+<summary><b>1. Delegation Runner (<code>skills/codex-delegate/scripts/codex_run.py</code>) — 8 subcommands &amp; examples</b></summary>
+
+<br>
+
+| Subcommand | Default Sandbox | Purpose |
 | :--- | :--- | :--- |
 | `status` | Read-only probe | Inspect launcher resolution, live proxy TCP reachability (`proxy_url`, `proxy_reachable`), `codex --version`, config defaults, and cache root. |
 | `start` | `read-only` | Start a new `Codex Thread` via `--prompt-file` or `stdin` (`-`); supports `--fresh`, `--write` (isolated worktree), and `--in-place`. |
 | `reply` | `read-only` | Resume an existing `Codex Thread` (`<thread_id>` or `--last`), automatically inspecting active thread worktrees with enforced sandboxing. |
-| `fork` | `read-only` | Branch an existing `Codex Thread` (`<thread_id>`) into a new independent `Codex Thread` (`--write` creates a fresh isolated worktree by default). |
-| `review` | `read-only` | Run grounded bug and regression review (`--uncommitted`, `--base <branch>`, `--commit <sha>`, or custom focus via `stdin`/`--prompt-file`). |
-| `adversarial-review` | `read-only` (`--fresh`) | Run skeptical architecture, rollback, and edge-case review with `file:line` citations and optional `--spec <path>` checking. |
-| `cancel` | Process-group signal | Terminate an active background `<run_id>` across its entire child process group (`SIGTERM` $\rightarrow$ `SIGKILL`) and mark `meta.json` cancelled. |
+| `fork` | `read-only` | Branch an existing `Codex Thread` (`<thread_id>`) into an independent `Codex Thread` (`--write` creates a fresh worktree by default). |
+| `review` | `read-only` | Grounded bug and regression review (`--uncommitted`, `--base <branch>`, `--commit <sha>`, or custom focus via `stdin`/`--prompt-file`). |
+| `adversarial-review` | `read-only` (`--fresh`) | Skeptical architecture, rollback, and edge-case audit with `file:line` citations and optional `--spec <path>` verification. |
+| `cancel` | Process-group signal | Terminate an active background `<run_id>` across its entire child process group (`SIGTERM` → `SIGKILL`) and mark `meta.json` cancelled. |
 | `cleanup` | Worktree maintenance | Remove delegated temporary Git worktrees cleanly by `<run_id>` or `--all` without touching your primary checkout. |
 
 ```bash
-RUNNER="skills/codex-delegate/scripts/codex_run.py"
+RUNNER="$HOME/.gemini/config/plugins/codex-delegate/skills/codex-delegate/scripts/codex_run.py"
 
 # Preflight readiness check
 python3 "$RUNNER" status
@@ -160,7 +153,7 @@ python3 "$RUNNER" status
 # Deep read-only architectural audit (unbounded background duration)
 python3 "$RUNNER" start --cwd . --reasoning-effort xhigh --prompt-file brief.md
 
-# Continue or fork a Codex Thread via stdin (no shell-string escaping hazards)
+# Continue or fork a Codex Thread via stdin (zero shell-escaping hazards)
 python3 "$RUNNER" reply <thread_id> - <<'EOF'
 Verify edge cases in error recovery.
 EOF
@@ -168,33 +161,38 @@ python3 "$RUNNER" fork <thread_id> - <<'EOF'
 Explore a lock-free alternative.
 EOF
 
-# Authorized write delegation inside an isolated Git worktree (main branch stays clean)
+# Authorized write delegation inside an isolated Git worktree
 python3 "$RUNNER" start --cwd . --write --prompt-file task.md
 
-# Standard diff review and fresh post-implementation adversarial review against a spec
+# Standard review & fresh post-implementation adversarial review
 python3 "$RUNNER" review --cwd . --uncommitted
 python3 "$RUNNER" adversarial-review --fresh --cwd . --spec resolution_brief.md --base main
 
-# Cancel a running delegation or clean up temporary delegated worktrees
+# Cancel active runs or clean up temporary worktrees
 python3 "$RUNNER" cancel <run_id>
 python3 "$RUNNER" cleanup --all
 ```
 
-### 2. Roundtable Controller (`skills/codex-roundtable/scripts/roundtable_ctl.py`)
+</details>
 
-| Subcommand | Description |
+<details>
+<summary><b>2. Roundtable Controller (<code>skills/codex-roundtable/scripts/roundtable_ctl.py</code>) — 6 subcommands &amp; examples</b></summary>
+
+<br>
+
+| Subcommand | Purpose |
 | :--- | :--- |
 | `init` | Initialize a new Three-Bucket `Roundtable Ledger` (`ledger.json` + `ledger.md`) for in-place deliberation. |
-| `show` | Recover compact `Roundtable Ledger` state in a single call (ideal after `/compact` context compaction). |
+| `show` | Recover compact `Roundtable Ledger` state in one call (ideal after `/compact` context compaction). |
 | `update` | Record `Codex Thread` IDs, token watermarks, and updates to `Verified Facts`, `Falsifiable Technical Claims`, and `Normative Trade-offs & Locked Decisions`. |
-| `rotate-check` | Evaluate whether major topic shift or $\ge$ 1,000,000 input tokens warrants rotating to a `--fresh` `Codex Thread` with a compact seed summary. |
-| `spawn` | Emit `handoff_brief.md` and create a dedicated roundtable `Conversation` via `ConversationService` (falling back to a ready-to-paste prompt if offline). |
-| `resolve` | Lock final decisions into `resolution_brief.md`, emit a clickable `conversation://<parent-id>` return link, and print the `--fresh` review verification command. |
+| `rotate-check` | Evaluate whether a major topic shift or ≥ 1,000,000 input tokens warrants rotating to a `--fresh` `Codex Thread` with a compact seed summary. |
+| `spawn` | Emit `handoff_brief.md` and create a dedicated roundtable `Conversation` via `ConversationService` (falling back to a copy-paste prompt if offline). |
+| `resolve` | Lock final decisions into `resolution_brief.md`, emit a clickable `conversation://<parent-id>` return link, and print the `--fresh` review command. |
 
 ```bash
-RT_CTL="skills/codex-roundtable/scripts/roundtable_ctl.py"
+RT_CTL="$HOME/.gemini/config/plugins/codex-delegate/skills/codex-roundtable/scripts/roundtable_ctl.py"
 
-# Start an in-place roundtable or spawn a dedicated roundtable Conversation
+# Initialize in-place or spawn a dedicated roundtable Conversation
 python3 "$RT_CTL" init --topic "Worktree isolation contract"
 python3 "$RT_CTL" spawn --topic "Worktree isolation contract" --question "Compare managed git worktrees vs in-place mutations"
 
@@ -206,37 +204,31 @@ python3 "$RT_CTL" rotate-check --roundtable-id <id>
 python3 "$RT_CTL" resolve --roundtable-id <id> --decision "Default --write to isolated Git worktrees" --verify "python3 -m pytest -v"
 ```
 
----
+</details>
 
-## Safety Guardrails
+<details>
+<summary><b>3. Prerequisites &amp; Safety Guardrails</b></summary>
 
-- **Read-Only Default Across Exploratory Commands**: `start`, `reply`, `fork`, `review`, and `adversarial-review` explicitly force `read-only` sandboxing on every invocation regardless of local `~/.codex/config.toml` defaults. Overriding `sandbox_mode`, `sandbox_permissions`, `approval_policy`, or `dangerously_bypass*` via `-c/--config` is rejected, `--add-dir` requires `--write`, and `--dangerously-bypass-approvals-and-sandbox` is never exposed.
-- **Isolated `--write` Worktree Mutations by Default**: Passing `--write` executes mutations inside an isolated temporary Git worktree recorded in `meta.json` so changes can be inspected and diff-reviewed before touching your working checkout. Requesting `--write` inside a non-Git directory fails fast unless `--in-place` is explicitly passed.
-- **Stdin/File Prompt Transport**: Prompts are delivered exclusively over `stdin` or `--prompt-file` rather than inline shell strings, preventing shell-escaping corruption on multi-line code blocks, quotes, backticks, and LaTeX math.
-- **Process-Group Lifecycle Hygiene**: Child `codex` processes run in isolated sessions (`start_new_session=True`), ensuring `cancel` or `SIGINT`/`SIGTERM` reaps the entire process tree without background quota leaks.
-- **Fresh-Thread Post-Implementation Review**: Concluding a roundtable requires verifying subsequent code changes in a brand-new `--fresh` `Codex Thread` (`adversarial-review --fresh --spec <resolution_brief.md> --base <branch>`), eliminating co-author confirmation bias.
+<br>
 
----
+**Prerequisites**
+- **OpenAI Codex CLI** (`@openai/codex`) installed and authenticated (`codex --version`). Resolved strictly in order: `$CODEX_BIN` → `~/.local/bin/codex` (preserving local proxy wrappers such as `clash-proxy.env`) → newest NVM `@openai/codex` binary → system `PATH`.
+- **Python 3.9+** (standard library only — zero third-party `pip` runtime dependencies).
+- **Git** (for diff review and isolated `--write` worktrees).
 
-## Domain Glossary & Architecture Decision Records
+**Safety Guardrails**
+- **Read-Only Default**: `start`, `reply`, `fork`, `review`, and `adversarial-review` explicitly force `read-only` sandboxing on every run regardless of `~/.codex/config.toml` defaults; overriding sandbox/approval flags via `-c/--config` is rejected, `--add-dir` requires `--write`, and `--dangerously-bypass-approvals-and-sandbox` is never exposed.
+- **Isolated `--write` Worktrees**: Write runs execute inside a temporary Git worktree recorded in `meta.json`; non-Git directories fail fast unless `--in-place` is passed explicitly.
+- **Stdin / File Prompt Transport**: Prompts travel exclusively over `stdin` or `--prompt-file`, eliminating shell-escaping corruption on code blocks, quotes, backticks, and formulas.
+- **Process-Group Cleanup**: Runs execute in dedicated process groups (`start_new_session=True`), so `cancel` or `SIGINT`/`SIGTERM` reaps the entire subprocess tree cleanly.
 
-- **[GLOSSARY.md](GLOSSARY.md)**: Canonical definitions for the project's six Ubiquitous Language terms (`Conversation`, `Codex Thread`, `Neutral Brief`, `Backstage Cross-Check`, `Roundtable Ledger`, and `Resolution Brief`).
-- **[Architecture Decision Records (`docs/adr/`)](docs/adr/)**:
-  - [ADR 0001 — Use a Zero-Dependency CLI Companion Runner Over Synchronous MCP](docs/adr/0001-cli-companion-over-sync-mcp.md)
-  - [ADR 0002 — Enforce Evidence-Gated Two-Round Cross-Checks and Fresh Post-Implementation Review](docs/adr/0002-evidence-gated-roundtable-and-fresh-review.md)
-
----
-
-## Running Tests
-
-Run the full automated test suite (manifest/domain invariants, delegation runner, roundtable controller, and isolated temporary-`$HOME` installer tests):
-
-```bash
-python3 -m pytest -v
-```
+</details>
 
 ---
 
-## License
+## Documentation, Tests & License
 
-[MIT](LICENSE) © 2026 Shuieng
+- **Domain Glossary**: [GLOSSARY.md](GLOSSARY.md) — canonical definitions for `Conversation`, `Codex Thread`, `Neutral Brief`, `Backstage Cross-Check`, `Roundtable Ledger`, and `Resolution Brief`.
+- **Architecture Decision Records**: [docs/adr/](docs/adr/) — [ADR 0001](docs/adr/0001-cli-companion-over-sync-mcp.md) (CLI companion over sync MCP) & [ADR 0002](docs/adr/0002-evidence-gated-roundtable-and-fresh-review.md) (evidence-gated cross-check & `--fresh` review).
+- **Automated Test Suite**: run `python3 -m pytest -v` (45 tests covering manifest invariants, async runner, roundtable controller, and isolated `$HOME` installer/rollback flows).
+- **License**: [MIT](LICENSE) © 2026 Shuieng

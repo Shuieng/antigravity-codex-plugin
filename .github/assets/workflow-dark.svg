@@ -1,0 +1,105 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="420" viewBox="0 0 1200 420" fill="none" role="img" aria-label="codex-delegate and codex-roundtable workflow showcase">
+  <rect x="1" y="1" width="1198" height="418" rx="16" fill="#0D1117" stroke="#263244" stroke-width="1.5"/>
+
+  <!-- Left Panel: Async Delegation & Worktree Isolation -->
+  <g transform="translate(22, 22)">
+    <rect x="0" y="0" width="566" height="376" rx="12" fill="#131922" stroke="#334155" stroke-width="1.2"/>
+    <!-- Header bar -->
+    <circle cx="20" cy="22" r="4.5" fill="#F87171" fill-opacity="0.85"/>
+    <circle cx="35" cy="22" r="4.5" fill="#FBBF24" fill-opacity="0.85"/>
+    <circle cx="50" cy="22" r="4.5" fill="#34D399" fill-opacity="0.85"/>
+    <text x="68" y="26" fill="#F0F6FC" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Ubuntu Mono', 'Noto Sans Mono', monospace" font-size="12" font-weight="700">codex-delegate</text>
+    <rect x="406" y="11" width="144" height="22" rx="6" fill="#0C2233" stroke="#1E4B6E" stroke-width="1"/>
+    <text x="478" y="26" text-anchor="middle" fill="#38BDF8" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Ubuntu Mono', 'Noto Sans Mono', monospace" font-size="10.5" font-weight="700">ASYNC WORKTREE</text>
+    <line x1="0" y1="42" x2="566" y2="42" stroke="#263244" stroke-width="1"/>
+
+    <!-- User prompt bubble -->
+    <rect x="18" y="56" width="530" height="44" rx="8" fill="#161E29" stroke="#263244" stroke-width="1"/>
+    <rect x="28" y="67" width="44" height="20" rx="5" fill="#0C2233"/>
+    <text x="50" y="81" text-anchor="middle" fill="#38BDF8" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Ubuntu Mono', 'Noto Sans Mono', monospace" font-size="10.5" font-weight="700">USER</text>
+    <text x="84" y="82" fill="#F0F6FC" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Ubuntu', 'Liberation Sans', sans-serif" font-size="13" font-weight="500">"Delegate a deep audit to Codex, then fix in a worktree."</text>
+
+    <!-- Terminal trace card -->
+    <rect x="18" y="114" width="530" height="174" rx="9" fill="#0B1017" stroke="#263244" stroke-width="1"/>
+    <text x="34" y="138" fill="#34D399" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Ubuntu Mono', 'Noto Sans Mono', monospace" font-size="11.5" font-weight="700">$</text>
+    <text x="48" y="138" fill="#F0F6FC" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Ubuntu Mono', 'Noto Sans Mono', monospace" font-size="11.5">python3 codex_run.py start --write --reasoning-effort xhigh</text>
+
+    <text x="34" y="164" fill="#64748B" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Ubuntu Mono', 'Noto Sans Mono', monospace" font-size="11">├─ process_group: isolated (start_new_session=True, no 3m cutoff)</text>
+    <text x="34" y="185" fill="#FBBF24" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Ubuntu Mono', 'Noto Sans Mono', monospace" font-size="11">├─ worktree: ~/.cache/codex-delegate/worktrees/run_a9f2</text>
+    <text x="34" y="206" fill="#34D399" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Ubuntu Mono', 'Noto Sans Mono', monospace" font-size="11">├─ main checkout: UNTOUCHED (0 modified files)</text>
+    <text x="34" y="227" fill="#38BDF8" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Ubuntu Mono', 'Noto Sans Mono', monospace" font-size="11">└─ envelope: [status=succeeded · elapsed=08m42s · thread=thr_04c]</text>
+
+    <!-- Diff audit summary pill row -->
+    <rect x="34" y="246" width="498" height="28" rx="6" fill="#131922" stroke="#263244" stroke-width="1"/>
+    <text x="46" y="264" fill="#34D399" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Ubuntu Mono', 'Noto Sans Mono', monospace" font-size="11" font-weight="700">+42</text>
+    <text x="76" y="264" fill="#F87171" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Ubuntu Mono', 'Noto Sans Mono', monospace" font-size="11" font-weight="700">-11</text>
+    <text x="108" y="264" fill="#94A3B8" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Ubuntu Mono', 'Noto Sans Mono', monospace" font-size="11">2 files in worktree · pytest: 45 passed · last_message.md</text>
+
+    <!-- Bottom workflow stepper -->
+    <g transform="translate(18, 306)">
+      <rect x="0" y="0" width="166" height="50" rx="8" fill="#161E29" stroke="#1E4B6E" stroke-width="1"/>
+      <text x="14" y="20" fill="#38BDF8" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Ubuntu Mono', 'Noto Sans Mono', monospace" font-size="10.5" font-weight="700">1. INSPECT DIFF</text>
+      <text x="14" y="38" fill="#94A3B8" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Ubuntu Mono', 'Noto Sans Mono', monospace" font-size="11">git -C worktree diff</text>
+
+      <rect x="182" y="0" width="166" height="50" rx="8" fill="#161E29" stroke="#1A5344" stroke-width="1"/>
+      <text x="196" y="20" fill="#34D399" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Ubuntu Mono', 'Noto Sans Mono', monospace" font-size="10.5" font-weight="700">2. VERIFY &amp; APPLY</text>
+      <text x="196" y="38" fill="#94A3B8" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Ubuntu Mono', 'Noto Sans Mono', monospace" font-size="11">tests pass → merge</text>
+
+      <rect x="364" y="0" width="166" height="50" rx="8" fill="#161E29" stroke="#5C4314" stroke-width="1"/>
+      <text x="378" y="20" fill="#FBBF24" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Ubuntu Mono', 'Noto Sans Mono', monospace" font-size="10.5" font-weight="700">3. CLEANUP</text>
+      <text x="378" y="38" fill="#94A3B8" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Ubuntu Mono', 'Noto Sans Mono', monospace" font-size="11">codex_run.py cleanup</text>
+    </g>
+  </g>
+
+  <!-- Right Panel: Three-Way Roundtable & Fresh Review -->
+  <g transform="translate(612, 22)">
+    <rect x="0" y="0" width="566" height="376" rx="12" fill="#131922" stroke="#334155" stroke-width="1.2"/>
+    <!-- Header bar -->
+    <circle cx="20" cy="22" r="4.5" fill="#F87171" fill-opacity="0.85"/>
+    <circle cx="35" cy="22" r="4.5" fill="#FBBF24" fill-opacity="0.85"/>
+    <circle cx="50" cy="22" r="4.5" fill="#34D399" fill-opacity="0.85"/>
+    <text x="68" y="26" fill="#F0F6FC" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Ubuntu Mono', 'Noto Sans Mono', monospace" font-size="12" font-weight="700">codex-roundtable</text>
+    <rect x="386" y="11" width="164" height="22" rx="6" fill="#0B2922" stroke="#1A5344" stroke-width="1"/>
+    <text x="468" y="26" text-anchor="middle" fill="#34D399" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Ubuntu Mono', 'Noto Sans Mono', monospace" font-size="10.5" font-weight="700">EVIDENCE-GATED</text>
+    <line x1="0" y1="42" x2="566" y2="42" stroke="#263244" stroke-width="1"/>
+
+    <!-- Blind parallel + Backstage cross-check strip -->
+    <g transform="translate(18, 56)">
+      <rect x="0" y="0" width="256" height="54" rx="8" fill="#161E29" stroke="#1E4B6E" stroke-width="1"/>
+      <text x="14" y="22" fill="#38BDF8" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Ubuntu Mono', 'Noto Sans Mono', monospace" font-size="10.5" font-weight="700">BLIND NEUTRAL BRIEF</text>
+      <text x="14" y="41" fill="#94A3B8" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Ubuntu', 'Liberation Sans', sans-serif" font-size="12">Antigravity &amp; Codex investigate separately</text>
+
+      <rect x="274" y="0" width="256" height="54" rx="8" fill="#161E29" stroke="#3E3469" stroke-width="1"/>
+      <text x="288" y="22" fill="#A78BFA" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Ubuntu Mono', 'Noto Sans Mono', monospace" font-size="10.5" font-weight="700">BACKSTAGE CROSS-CHECK</text>
+      <text x="288" y="41" fill="#94A3B8" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Ubuntu', 'Liberation Sans', sans-serif" font-size="12">≤ 2 rounds · reconcile facts by code/data</text>
+    </g>
+
+    <!-- Three-Bucket Roundtable Ledger -->
+    <rect x="18" y="124" width="530" height="164" rx="9" fill="#0B1017" stroke="#263244" stroke-width="1"/>
+    <text x="34" y="146" fill="#64748B" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Ubuntu Mono', 'Noto Sans Mono', monospace" font-size="10.5" font-weight="700">DISK-BACKED ROUNDTABLE LEDGER (SURVIVES /compact)</text>
+
+    <!-- Bucket 1 -->
+    <rect x="34" y="158" width="498" height="34" rx="6" fill="#161E29" stroke="#1A5344" stroke-width="1"/>
+    <rect x="44" y="166" width="108" height="18" rx="4" fill="#0B2922"/>
+    <text x="98" y="179" text-anchor="middle" fill="#34D399" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Ubuntu Mono', 'Noto Sans Mono', monospace" font-size="10" font-weight="700">VERIFIED FACTS</text>
+    <text x="164" y="179" fill="#F0F6FC" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Ubuntu Mono', 'Noto Sans Mono', monospace" font-size="11">[Grounded: codex_run.py:184] pgrp isolation</text>
+
+    <!-- Bucket 2 -->
+    <rect x="34" y="200" width="498" height="34" rx="6" fill="#161E29" stroke="#1E4B6E" stroke-width="1"/>
+    <rect x="44" y="208" width="108" height="18" rx="4" fill="#0C2233"/>
+    <text x="98" y="221" text-anchor="middle" fill="#38BDF8" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Ubuntu Mono', 'Noto Sans Mono', monospace" font-size="10" font-weight="700">CLAIMS</text>
+    <text x="164" y="221" fill="#F0F6FC" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Ubuntu Mono', 'Noto Sans Mono', monospace" font-size="11">[Hypothesis: check lock-free p99 latency]</text>
+
+    <!-- Bucket 3 -->
+    <rect x="34" y="242" width="498" height="34" rx="6" fill="#161E29" stroke="#5C4314" stroke-width="1"/>
+    <rect x="44" y="250" width="108" height="18" rx="4" fill="#2B210B"/>
+    <text x="98" y="263" text-anchor="middle" fill="#FBBF24" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Ubuntu Mono', 'Noto Sans Mono', monospace" font-size="10" font-weight="700">DECISIONS</text>
+    <text x="164" y="263" fill="#F0F6FC" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Ubuntu Mono', 'Noto Sans Mono', monospace" font-size="11">Resolution Brief → conversation:// return</text>
+
+    <!-- Mandatory fresh review footer -->
+    <rect x="18" y="306" width="530" height="50" rx="8" fill="#0B2922" stroke="#1A5344" stroke-width="1.2"/>
+    <circle cx="38" cy="331" r="6" fill="#34D399"/>
+    <text x="54" y="327" fill="#F0F6FC" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Ubuntu Mono', 'Noto Sans Mono', monospace" font-size="11.5" font-weight="700">POST-IMPLEMENTATION AUDIT: adversarial-review --fresh</text>
+    <text x="54" y="345" fill="#94A3B8" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Ubuntu', 'Liberation Sans', sans-serif" font-size="12">Brand-new Codex Thread audits the diff against Resolution Brief (zero co-author bias)</text>
+  </g>
+</svg>
