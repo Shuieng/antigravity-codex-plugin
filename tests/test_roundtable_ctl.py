@@ -1402,6 +1402,58 @@ def test_brief_templates_and_skills_enforce_anti_recursion_and_plain_language_sy
     )
 
 
+def test_roundtable_protocol_scales_investigation_with_bounded_subtracks_and_gap_fill(
+    tmp_path: Path,
+) -> None:
+    rt_skill = SKILL_MD_PATH.read_text(encoding="utf-8")
+
+    # 1. Complexity-tiered investigation: narrow direct lookup vs broad 2-3 non-overlapping sub-questions
+    assert re.search(r"2(?:–|-|\s+to\s+)3\s+non-overlapping\s+sub-questions", rt_skill, flags=re.IGNORECASE), (
+        "SKILL.md must cap broad/multi-module decomposition at 2-3 non-overlapping sub-questions on high-thinking models"
+    )
+    assert re.search(r"8(?:–|-|\s+to\s+)12\b", rt_skill), (
+        "SKILL.md must bound parallel subagent tracks to 8-12 tool steps so tracks return partial findings + gaps instead of looping"
+    )
+    assert "research" in rt_skill and "browser" in rt_skill, (
+        "SKILL.md must route local code tracks to offline `research` subagents and live web pages to `browser` / host search"
+    )
+    assert "straggler" in rt_skill.lower() or "stalled" in rt_skill.lower(), (
+        "SKILL.md must instruct cancelling stalled straggler tracks once peer tracks complete"
+    )
+
+    # 2. Keep Codex on a single Codex Thread (no nested subagent fan-out inside codex exec)
+    #    and preserve user's active language rather than demolab's Simplified Technical English rule
+    assert "simplified technical english" not in rt_skill.lower(), (
+        "SKILL.md must preserve user conversation language rather than importing English-only synthesis mandates"
+    )
+
+    # 3. Explicit 1-pass gap fill for shared blind spots alongside Backstage Cross-Check
+    assert re.search(r"(?:1|one)[- ]pass.*gap|1\s+targeted\s+(?:follow-up|gap[- ]fill)\s+pass", rt_skill, flags=re.IGNORECASE), (
+        "SKILL.md must include at most 1 targeted gap-fill pass to close cheaply verifiable shared blind spots"
+    )
+
+    # 4. Dedicated spawned Conversation handoff_brief.md also carries tiered decomposition & gap-fill guidance
+    cache_dir = tmp_path / "cache"
+    sp_res = run_ctl(
+        "--cache-dir",
+        str(cache_dir),
+        "spawn",
+        "--roundtable-id",
+        "rt-tiered-research",
+        "--topic",
+        "Cross-module checkpointing and recovery",
+        "--question",
+        "Compare checkpoint state layout across trainer, dataloader, and evaluator",
+    )
+    assert sp_res.returncode == 0, sp_res.stderr
+    handoff_md = (
+        cache_dir / "roundtables" / "rt-tiered-research" / "handoff_brief.md"
+    ).read_text(encoding="utf-8")
+    assert re.search(r"2(?:–|-|\s+to\s+)3\s+non-overlapping\s+sub-questions", handoff_md, flags=re.IGNORECASE)
+    assert re.search(r"gap[- ]fill", handoff_md, flags=re.IGNORECASE)
+
+
+
 
 
 

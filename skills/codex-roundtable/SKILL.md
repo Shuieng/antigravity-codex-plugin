@@ -32,20 +32,26 @@ Facilitate a disciplined three-party deliberation where Antigravity and Codex in
 - **Check `Codex Thread` rotation**: Before switching major topics or whenever `update` emits `ROTATE_RECOMMENDED` (>= 70% real context occupancy via `--context-tokens`/`--context-window`, or >= 1,000,000 cumulative net input tokens), run:
   `python3 <skill_dir>/scripts/roundtable_ctl.py rotate-check --roundtable-id <id> [--new-topic "<topic>"]`
   When `ROTATE_RECOMMENDED` fires, start a `--fresh` `Codex Thread` (`codex_run.py start --fresh`) seeded solely with the compact Three-Bucket summary from `rotate-check`, then record `--codex-thread-id <new_id> --rotated [--new-topic "<topic>"]` via `update`.
+- **Scale investigation by complexity**:
+  - **Localized scope** (1–2 files or a single mechanism): inspect primary files directly in the host `Conversation` alongside a single `Codex Thread`.
+  - **Broad or cross-module scope** (>= 3 subsystems/modules, repository-wide root-cause hunts, or external ecosystem trade-offs): decompose into **2–3 non-overlapping sub-questions** (high-thinking model cap):
+    - **Antigravity tracks**: spawn concurrent read-only `research` subagents for local codebase/log tracks (host `research` subagents have no network access, so route live web or authenticated pages to `browser` subagents or host search tools; execute tracks directly if subagent tools are unavailable). Give each subagent a distinct scope, primary-source grounding (`file:line` or raw outputs rather than summaries), and a budget of **8–12 tool steps**—returning partial verified findings plus remaining gaps on budget exhaustion rather than looping, and cancelling stalled straggler tracks once peer tracks complete. For external ecosystem questions, attach only objective primary specs/API facts and URLs (zero conclusions) to the `Neutral Brief`.
+    - **Codex track**: keep a single `Codex Thread` (avoid nested subagent fan-out inside `codex exec`), framing the `Neutral Brief` around the same 2–3 non-overlapping sub-questions with bounded exploration and explicit gap reporting.
 - **Send an unbiased `Neutral Brief`** in the user's conversation language via `--prompt-file` or stdin on Round 1 (`codex_run.py start --fresh --cwd <repo_root> --prompt-file <brief.md>`) and on **every new mid-session sub-topic** (`reply <thread_id>` or `fork <thread_id>`):
-  - Restate only the core question, constraints, and primary file/log pointers without Antigravity's hypothesis or leanings, stripping meta-routing phrases (such as *"discuss with Codex and Antigravity"*).
-  - Include a single-party role header telling Codex it is already answering as the Codex peer in this roundtable: inspect primary repository sources directly, write complete, natural sentences in the user's language using established domain terms, and do not invoke `agy`, `antigravity`, or nested `codex` CLIs.
+  - Restate only the core question (or the 2–3 non-overlapping sub-questions on broad topics), constraints, and primary file/log/spec pointers without Antigravity's hypothesis or leanings, stripping meta-routing phrases (such as *"discuss with Codex and Antigravity"*).
+  - Include a single-party role header telling Codex it is already answering as the Codex peer in this roundtable: inspect primary repository sources directly, report remaining evidence gaps explicitly rather than looping, write complete, natural sentences in the user's language using established domain terms, and do not invoke `agy`, `antigravity`, or nested `codex` CLIs.
   - Explicitly invite Codex to run read-only verification scripts and repository inspections (and scope `git status` to relevant paths on dirty repos).
-- **Investigate independently in parallel**: While `codex_run.py` runs in the background (waiting on reactive task wakeup), inspect primary code, configs, and logs directly to form Antigravity's independent view before reading Codex's `last_message.md`.
-- **Done when**: Both Antigravity's primary-source findings and `codex_run.py`'s completed output (`thread_id`, token usage, `last_message.md` path) are ready.
+- **Investigate independently in parallel**: While `codex_run.py` runs in the background (waiting on reactive task wakeup), complete Antigravity's direct or subagent primary-source tracks to form an independent view before reading Codex's `last_message.md`.
+- **Done when**: Both Antigravity's primary-source findings (including any remaining sub-track gaps) and `codex_run.py`'s completed output (`thread_id`, token usage, `last_message.md` path) are ready.
 
-### 3. Evidence-Gated `Backstage Cross-Check`
+### 3. Gap Fill & Evidence-Gated `Backstage Cross-Check`
 
-- Proceed straight to Step 4 when peers agree on the facts or diverge solely on normative design values.
+- **One-pass gap fill for shared blind spots**: Before presenting options—even when peers do not contradict each other—inspect returned gaps and `[Hypothesis: <cheapest check to falsify>]` claims; if an important codebase or runtime gap can be settled cheaply via a read-only file check or command, run **at most 1 targeted gap-fill pass** so verifiable unknowns become `[Grounded: ...]` facts.
+- Proceed straight to Step 4 once material gaps are closed and peers agree on the facts or diverge solely on normative design values.
 - When peers disagree on factual code behavior, math, or runtime feasibility:
-  1. **Round 1 (default)**: Send 1 `codex_run.py reply <thread_id>` sharing exact `file:line` citations or read-only command outputs so either peer can verify and retract factual misreads backstage.
+  1. **Round 1 (default)**: Send 1 `codex_run.py reply <thread_id>` sharing exact `file:line` citations or read-only command outputs (including any gap-fill evidence) so either peer can verify and retract factual misreads backstage.
   2. **Round 2 (strictly evidence-gated, hard cap 2)**: Run a 2nd and final backstage `reply` **only when Round 1 produced new script measurements or newly discovered code evidence** requiring peer verification. Stop backstage exchange once remaining differences are value trade-offs.
-- **Done when**: Factual discrepancies are reconciled against primary evidence in at most 2 backstage rounds.
+- **Done when**: Cheaply verifiable shared blind spots are closed (<= 1 gap-fill pass) and factual discrepancies are reconciled against primary evidence in at most 2 backstage rounds.
 
 ### 4. Plain-Language Human Synthesis & `Roundtable Ledger` Update
 

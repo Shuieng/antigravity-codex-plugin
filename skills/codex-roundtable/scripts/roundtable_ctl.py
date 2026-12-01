@@ -684,7 +684,7 @@ def render_handoff_brief(
         "## Protocol Bootstrap",
         "1. Activate the `codex-roundtable` skill and match the user's active conversation language across the `Neutral Brief`, `Roundtable Ledger`, and plain-language user synthesis.",
         f'2. Recover ledger state and bind this Conversation: `python3 {q_self}{cache_flag} show --roundtable-id {q_rt} --conversation-id "$ANTIGRAVITY_CONVERSATION_ID"`',
-        f"3. Frame Round 1 as an unbiased `Neutral Brief` (stating Codex's single-party peer role: answer directly in complete sentences and do not invoke `agy`, `antigravity`, or nested `codex` CLIs) via `python3 {q_codex} start --fresh --cwd <repo_root> --prompt-file <neutral_brief.md>` while investigating primary sources independently in parallel.",
+        f"3. Frame Round 1 as an unbiased `Neutral Brief` (stating Codex's single-party peer role: answer directly in complete sentences, report remaining gaps rather than looping, and do not invoke `agy`, `antigravity`, or nested `codex` CLIs) via `python3 {q_codex} start --fresh --cwd <repo_root> --prompt-file <neutral_brief.md>` while investigating primary sources independently in parallel (for broad >= 3-module topics, decompose into 2-3 non-overlapping sub-questions across 8-12-step read-only `research` subagents on Antigravity and the single `Codex Thread`, followed by at most 1 targeted gap-fill pass).",
         f"4. Keep `[Grounded: ...]` / `[Hypothesis: ...]` tags backstage in the ledger, explain findings to the human in everyday prose, and when settled run `python3 {q_self}{cache_flag} resolve --roundtable-id {q_rt}` to emit `resolution_brief.md` and return to the parent Conversation.",
         "",
     ]

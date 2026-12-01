@@ -89,7 +89,7 @@ cd antigravity-codex-plugin
 | :--- | :--- | :--- |
 | **深度审计与长排障** | 3 分钟强制中断，原始事件流灌满主 `Conversation` | 独立进程组异步后台运行（无超时上限），完成后返回 ≤ 8 KB 精简信封 |
 | **委派代码修改** | 直接改写当前主工作区，回滚成本高 | `--write` 默认在隔离临时 Git Worktree 中执行，审完 Diff 再决定合并或清理 |
-| **多轮三方讨论** | 提示词锚定、礼貌改口、堆砌机器黑话与套娃互调 | 同语种 `Neutral Brief`（含防套娃单方声明）+ 幕后 `Backstage Cross-Check`（上限 2 轮）+ 前台平实人话转译（机器标签仅留后台台账） |
+| **多轮三方讨论** | 提示词锚定、礼貌改口、堆砌机器黑话与套娃互调 | 同语种 `Neutral Brief` + 复杂议题 2–3 子轨并行取证 + 单轮缺口补查与幕后 `Backstage Cross-Check`（上限 2 轮）+ 前台平实人话转译 |
 | **长对话上下文压缩** | `/compact` 后丢失既有事实与锁定结论 | 磁盘持久化三桶 `Roundtable Ledger`，≥ 100 万 Token 或切主题时平滑轮换线程 |
 | **实现后代码审查** | 参与设计的同一线程审查自己代码，存在确认偏误 | 强制在全新 `Codex Thread` 中执行 `adversarial-review --fresh` 对照 `Resolution Brief` 审计 |
 
@@ -232,5 +232,5 @@ python3 "$RT_CTL" resolve --roundtable-id <id> --decision "--write 默认在隔�
 
 - **领域词汇表**：[GLOSSARY.md](GLOSSARY.md) — 定义六大核心统一语言术语（`Conversation`、`Codex Thread`、`Neutral Brief`、`Backstage Cross-Check`、`Roundtable Ledger`、`Resolution Brief`）。
 - **架构决策记录**：[docs/adr/](docs/adr/) — [ADR 0001](docs/adr/0001-cli-companion-over-sync-mcp.md)（零依赖 CLI 伴生运行器）与 [ADR 0002](docs/adr/0002-evidence-gated-roundtable-and-fresh-review.md)（证据门控幕后核验与 `--fresh` 审查）。
-- **自动化测试**：运行 `python3 -m pytest -v`（49 项测试覆盖插件清单、异步运行器、圆桌控制器、防套娃与人话转译规范及隔离 `$HOME` 安装/卸载/恢复流程）。
+- **自动化测试**：运行 `python3 -m pytest -v`（50 项测试覆盖插件清单、异步运行器、圆桌控制器、分档取证与防套娃/人话转译规范及隔离 `$HOME` 安装/卸载/恢复流程）。
 - **开源协议**：[MIT](LICENSE) © 2026 Shuieng

@@ -89,7 +89,7 @@ Running Codex synchronously through external MCP tools hits a hard **3-minute ti
 | :--- | :--- | :--- |
 | **Long audits & debugging** | Hard-killed at 3:00; raw streams flood your `Conversation` | Unbounded async process groups (`start_new_session`); compact ≤ 8 KB reactive envelope |
 | **Delegated code edits** | Mutates your active working tree directly | `--write` defaults to an isolated temporary Git worktree; audit diff before applying |
-| **Multi-agent debates** | Prompt anchoring, polite flips, and jargon soup | Blind `Neutral Brief` (anti-recursion role guard) + `Backstage Cross-Check` (cap: 2) + plain-language human synthesis |
+| **Multi-agent debates** | Prompt anchoring, polite flips, and jargon soup | Blind `Neutral Brief` + tiered 2–3 sub-track investigation + 1-pass gap fill & `Backstage Cross-Check` (cap: 2) + plain-language synthesis |
 | **Context compaction** | `/compact` wipes prior facts & agreements | Disk-backed Three-Bucket `Roundtable Ledger` + clean `Codex Thread` rotation at ≥ 1M tokens |
 | **Post-edit review** | Co-design thread validates its own assumptions | Mandatory `adversarial-review --fresh` in a brand-new `Codex Thread` against the `Resolution Brief` |
 
@@ -232,5 +232,5 @@ python3 "$RT_CTL" resolve --roundtable-id <id> --decision "Default --write to is
 
 - **Domain Glossary**: [GLOSSARY.md](GLOSSARY.md) — canonical definitions for `Conversation`, `Codex Thread`, `Neutral Brief`, `Backstage Cross-Check`, `Roundtable Ledger`, and `Resolution Brief`.
 - **Architecture Decision Records**: [docs/adr/](docs/adr/) — [ADR 0001](docs/adr/0001-cli-companion-over-sync-mcp.md) (CLI companion over sync MCP) & [ADR 0002](docs/adr/0002-evidence-gated-roundtable-and-fresh-review.md) (evidence-gated cross-check & `--fresh` review).
-- **Automated Test Suite**: run `python3 -m pytest -v` (49 tests covering manifest invariants, async runner, roundtable controller, plain-language/anti-recursion prompt contracts, and isolated `$HOME` installer/rollback flows).
+- **Automated Test Suite**: run `python3 -m pytest -v` (50 tests covering manifest invariants, async runner, roundtable controller, tiered investigation & plain-language/anti-recursion prompt contracts, and isolated `$HOME` installer/rollback flows).
 - **License**: [MIT](LICENSE) © 2026 Shuieng
