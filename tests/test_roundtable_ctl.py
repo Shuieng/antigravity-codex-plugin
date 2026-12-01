@@ -1034,6 +1034,304 @@ def test_show_conversation_id_update_autobind_rotated_new_topic_and_real_brief_c
         assert proc_res.returncode == 0, f"Brief command failed: {raw_cmd!r}\nstderr: {proc_res.stderr}"
 
 
+def test_btw_promotion_id_rebind_standalone_resolve_cleanup_reopen_and_context_rotation(
+    tmp_path: Path,
+) -> None:
+    cache_dir = tmp_path / "cache"
+
+    # 1. init rejects non-positive --token-threshold
+    bad_init = run_ctl(
+        "--cache-dir",
+        str(cache_dir),
+        "init",
+        "--roundtable-id",
+        "bad-thresh",
+        "--token-threshold",
+        "0",
+    )
+    assert bad_init.returncode != 0
+
+    # 2. Simulate /btw side-session roundtable initialized under ephemeral ID `btw-conv-old`
+    # with parent `main-parent-01`, then promoted to standalone `promoted-conv-new`.
+    init_res = run_ctl(
+        "--cache-dir",
+        str(cache_dir),
+        "init",
+        "--roundtable-id",
+        "rt-btw",
+        "--topic",
+        "Section 3.1 architecture",
+        "--conversation-id",
+        "btw-conv-old",
+        "--parent-conversation-id",
+        "main-parent-01",
+    )
+    assert init_res.returncode == 0, init_res.stderr
+
+    # 3. Context-occupancy rotation: 909,717 billed tokens with 154,786 / 828,400 real context (18.7%)
+    # must NOT trigger premature ROTATE_RECOMMENDED even after Round 2 pushes billed > 1,000,000.
+    up1 = run_ctl(
+        "--cache-dir",
+        str(cache_dir),
+        "update",
+        "--roundtable-id",
+        "rt-btw",
+        "--codex-thread-id",
+        "tid-btw-1",
+        "--increment-round",
+        "--add-net-input-tokens",
+        "143893",
+        "--add-billed-input-tokens",
+        "909717",
+        "--context-tokens",
+        "154786",
+        "--context-window",
+        "828400",
+        "--add-tradeoff",
+        "T1: 0 subsections vs 2 subsections",
+        "--add-tradeoff",
+        "T2: delete Table 3-1 vs keep compact table",
+        env_overrides={"ANTIGRAVITY_CONVERSATION_ID": "btw-conv-old"},
+    )
+    assert up1.returncode == 0, up1.stderr
+    assert "ROTATE_RECOMMENDED" not in up1.stdout
+
+    # Combining any two of --input-tokens / --add-input-tokens / --add-net-input-tokens must be rejected cleanly
+    for bad_args in (
+        ["--input-tokens", "1000", "--add-input-tokens", "500"],
+        ["--add-input-tokens", "1000", "--add-net-input-tokens", "500"],
+    ):
+        bad_mix = run_ctl("--cache-dir", str(cache_dir), "update", "--roundtable-id", "rt-btw", *bad_args)
+        assert bad_mix.returncode != 0
+
+    # Round 2 adds 160,000 billed (total billed > 1,069,717), real context 175,000 / 828,400 (21.1%) -> still NO rotate!
+    # Also simulate /btw promotion: ANTIGRAVITY_CONVERSATION_ID is now `promoted-conv-new`
+    up2 = run_ctl(
+        "--cache-dir",
+        str(cache_dir),
+        "update",
+        "--roundtable-id",
+        "rt-btw",
+        "--increment-round",
+        "--add-net-input-tokens",
+        "20214",
+        "--add-billed-input-tokens",
+        "160000",
+        "--context-tokens",
+        "175000",
+        "--context-window",
+        "828400",
+        env_overrides={"ANTIGRAVITY_CONVERSATION_ID": "promoted-conv-new"},
+    )
+    assert up2.returncode == 0, up2.stderr
+    assert "ROTATE_RECOMMENDED" not in up2.stdout
+
+    # An update running under the archived obsolete alias must NOT revert canonical conversation_id
+    up_stale_alias = run_ctl(
+        "--cache-dir",
+        str(cache_dir),
+        "update",
+        "--roundtable-id",
+        "rt-btw",
+        "--add-fact",
+        "Observed alias stability",
+        env_overrides={"ANTIGRAVITY_CONVERSATION_ID": "btw-conv-old"},
+    )
+    assert up_stale_alias.returncode == 0, up_stale_alias.stderr
+
+    ledger_after_promo = json.loads(
+        (cache_dir / "roundtables" / "rt-btw" / "ledger.json").read_text(encoding="utf-8")
+    )
+    assert ledger_after_promo["conversation_id"] == "promoted-conv-new"
+    assert "btw-conv-old" in ledger_after_promo["conversation_id_aliases"]
+    assert ledger_after_promo["lifetime_billed_input_tokens"] == 1069717
+    assert ledger_after_promo["context_tokens"] == 175000
+    assert ledger_after_promo["context_window"] == 828400
+
+    # Stale low context_tokens must NOT suppress rotation when net tokens cross 1,000,000
+    up_net_cross = run_ctl(
+        "--cache-dir",
+        str(cache_dir),
+        "update",
+        "--roundtable-id",
+        "rt-btw",
+        "--add-net-input-tokens",
+        "900000",
+        env_overrides={"ANTIGRAVITY_CONVERSATION_ID": "promoted-conv-new"},
+    )
+    assert up_net_cross.returncode == 0, up_net_cross.stderr
+    assert "ROTATE_RECOMMENDED" in up_net_cross.stdout
+    # Reset back below 1M so we also verify high context utilization triggers independently
+    run_ctl(
+        "--cache-dir",
+        str(cache_dir),
+        "update",
+        "--roundtable-id",
+        "rt-btw",
+        "--rotated",
+        "--add-net-input-tokens",
+        "100000",
+        env_overrides={"ANTIGRAVITY_CONVERSATION_ID": "promoted-conv-new"},
+    )
+
+    # Post-promotion `show` without --roundtable-id works for BOTH new ID and archived alias
+    show_new = run_ctl(
+        "--cache-dir",
+        str(cache_dir),
+        "show",
+        env_overrides={"ANTIGRAVITY_CONVERSATION_ID": "promoted-conv-new"},
+    )
+    assert show_new.returncode == 0, show_new.stderr
+    assert "rt-btw" in show_new.stdout
+
+    show_old = run_ctl(
+        "--cache-dir",
+        str(cache_dir),
+        "show",
+        env_overrides={"ANTIGRAVITY_CONVERSATION_ID": "btw-conv-old"},
+    )
+    assert show_old.returncode == 0, show_old.stderr
+    assert "rt-btw" in show_old.stdout
+
+    # Crossing >= 70% real context utilization triggers ROTATE_RECOMMENDED
+    up_high_ctx = run_ctl(
+        "--cache-dir",
+        str(cache_dir),
+        "update",
+        "--roundtable-id",
+        "rt-btw",
+        "--context-tokens",
+        "600000",
+        "--context-window",
+        "828400",
+        env_overrides={"ANTIGRAVITY_CONVERSATION_ID": "promoted-conv-new"},
+    )
+    assert up_high_ctx.returncode == 0, up_high_ctx.stderr
+    assert "ROTATE_RECOMMENDED" in up_high_ctx.stdout
+
+    # 4. Resolve with --standalone (suppresses return link while preserving parent_conversation_id),
+    # custom --base & --files, --summary persisted, and clears open tradeoffs + rotation flags.
+    res_resolve = run_ctl(
+        "--cache-dir",
+        str(cache_dir),
+        "resolve",
+        "--roundtable-id",
+        "rt-btw",
+        "--standalone",
+        "--summary",
+        "Keep 3.1 flat with zero L3 headings.",
+        "--decision",
+        "D1: Flat 3-paragraph Section 3.1",
+        "--scope",
+        "docs/specs/plan.md",
+        "--base",
+        "main",
+        "--files",
+        "docs/specs/plan.md",
+        env_overrides={"ANTIGRAVITY_CONVERSATION_ID": "promoted-conv-new"},
+    )
+    assert res_resolve.returncode == 0, res_resolve.stderr
+    assert "conversation://" not in res_resolve.stdout
+    assert "--base main" in res_resolve.stdout
+    assert "--files docs/specs/plan.md" in res_resolve.stdout
+
+    resolved = json.loads(
+        (cache_dir / "roundtables" / "rt-btw" / "ledger.json").read_text(encoding="utf-8")
+    )
+    assert resolved["status"] == "resolved"
+    assert resolved["conversation_id"] == "promoted-conv-new"
+    assert resolved["parent_conversation_id"] == "main-parent-01"
+    assert resolved["standalone"] is True
+    assert resolved["normative_tradeoffs"] == []
+    assert len(resolved["resolved_tradeoffs"]) == 2
+    assert resolved["rotate_recommended"] is False
+    assert resolved["rotate_reasons"] == []
+    assert resolved["resolution_summary"] == "Keep 3.1 flat with zero L3 headings."
+
+    brief_md = (cache_dir / "roundtables" / "rt-btw" / "resolution_brief.md").read_text(encoding="utf-8")
+    assert "promoted-conv-new" in brief_md
+    assert "main-parent-01" in brief_md
+    assert "Return to Parent Conversation" not in brief_md
+    assert "--files docs/specs/plan.md" in brief_md
+
+    # 5. Updating a resolved ledger without reopening is rejected; `reopen` + `resolve --replace-decisions` amends cleanly
+    blocked_up = run_ctl(
+        "--cache-dir",
+        str(cache_dir),
+        "update",
+        "--roundtable-id",
+        "rt-btw",
+        "--add-fact",
+        "Late edit",
+    )
+    assert blocked_up.returncode != 0
+
+    reopen_res = run_ctl(
+        "--cache-dir",
+        str(cache_dir),
+        "reopen",
+        "--roundtable-id",
+        "rt-btw",
+        "--reason",
+        "User revised Figure 3-1 title",
+    )
+    assert reopen_res.returncode == 0, reopen_res.stderr
+    reopened = json.loads(
+        (cache_dir / "roundtables" / "rt-btw" / "ledger.json").read_text(encoding="utf-8")
+    )
+    assert reopened["status"] == "active"
+
+    # `show` on reopened ledger flags the prior brief as stale
+    show_reopened = run_ctl("--cache-dir", str(cache_dir), "show", "--roundtable-id", "rt-btw")
+    assert show_reopened.returncode == 0
+    assert "stale - reopened" in show_reopened.stdout
+
+    # Passing a directory to --out fails BEFORE overwriting canonical resolution_brief.md
+    bad_out = run_ctl(
+        "--cache-dir",
+        str(cache_dir),
+        "resolve",
+        "--roundtable-id",
+        "rt-btw",
+        "--replace-decisions",
+        "--decision",
+        "SHOULD NOT PUBLISH",
+        "--out",
+        str(tmp_path),
+    )
+    assert bad_out.returncode != 0
+    assert "SHOULD NOT PUBLISH" not in (
+        cache_dir / "roundtables" / "rt-btw" / "resolution_brief.md"
+    ).read_text(encoding="utf-8")
+
+    amend_res = run_ctl(
+        "--cache-dir",
+        str(cache_dir),
+        "resolve",
+        "--roundtable-id",
+        "rt-btw",
+        "--replace-decisions",
+        "--decision",
+        "D1-v2: Flat 3-paragraph Section 3.1 with renamed Figure 3-1",
+    )
+    assert amend_res.returncode == 0, amend_res.stderr
+    amended = json.loads(
+        (cache_dir / "roundtables" / "rt-btw" / "ledger.json").read_text(encoding="utf-8")
+    )
+    assert amended["locked_decisions"] == ["D1-v2: Flat 3-paragraph Section 3.1 with renamed Figure 3-1"]
+    assert amended["resolution_summary"] == "Keep 3.1 flat with zero L3 headings."
+    amended_brief = (cache_dir / "roundtables" / "rt-btw" / "resolution_brief.md").read_text(encoding="utf-8")
+    assert "Keep 3.1 flat with zero L3 headings." in amended_brief
+    assert "D1-v2" in amended_brief and "D1: Flat" not in amended_brief
+
+    # 6. `resolve --help` includes clear flag descriptions including repeatable hint
+    help_res = run_ctl("resolve", "--help")
+    assert help_res.returncode == 0
+    assert "repeatable" in help_res.stdout.lower()
+    assert "--standalone" in help_res.stdout
+
+
+
 
 
 

@@ -136,12 +136,12 @@ cd antigravity-codex-plugin
 | 子命令 | 默认沙箱 | 功能说明 |
 | :--- | :--- | :--- |
 | `status` | 只读探针 | 检查 Codex 启动器解析链、代理 TCP 连通性（`proxy_url`、`proxy_reachable`）、版本号、默认配置与缓存路径。 |
-| `start` | `read-only` | 通过 `--prompt-file` 或标准输入（`-`）启动新 `Codex Thread`；支持 `--fresh`、`--write`（隔离 Worktree）与 `--in-place`。 |
+| `start` | `read-only` | 通过 `--prompt-file` 或标准输入（`-`）启动新 `Codex Thread`；支持 `--fresh`（默认关闭 Codex 持久记忆，可传 `--with-memories` 开启）、`--write`（隔离 Worktree）与 `--in-place`。 |
 | `reply` | `read-only` | 续接已有 `Codex Thread`（`<thread_id>` 或 `--last`），自动进入该线程未清理的隔离 Worktree 并强制沙箱边界。 |
 | `fork` | `read-only` | 从已有 `<thread_id>` 分叉出全新独立 `Codex Thread`（`--write` 默认分配全新隔离 Worktree）。 |
 | `review` | `read-only` | 代码缺陷与回归审查（支持 `--uncommitted`、`--base <branch>`、`--commit <sha>` 或经 `stdin`/`--prompt-file` 传入重点）。 |
-| `adversarial-review` | `read-only`（`--fresh`） | 审慎质疑视角的架构、回滚与边界漏测审查，要求精确 `file:line` 引用，支持 `--spec <path>` 核对规范。 |
-| `cancel` | 进程组终止 | 向指定 `<run_id>` 的整个子进程组发送 `SIGTERM` → `SIGKILL` 并标记 `meta.json` 为已取消。 |
+| `adversarial-review` | `read-only`（`--fresh`） | 审慎质疑视角的架构、回滚与边界漏测审查，默认隔离持久记忆，要求精确 `file:line` 引用，支持 `--spec <path>` 与 `--files <path>`（支持未跟踪文件）。 |
+| `cancel` | 进程组终止 | 向指定 `<run_id>` 的整个子进程组发送 `SIGTERM` → `SIGKILL` 并标记 `meta.json` 为已取消（绝不覆盖已结束任务状态）。 |
 | `cleanup` | Worktree 清理 | 按 `<run_id>` 或 `--all` 安全清理 `<cache_dir>/worktrees/` 下的临时 Git Worktree，不影响主工作区。 |
 
 ```bash
@@ -176,18 +176,19 @@ python3 "$RUNNER" cleanup --all
 </details>
 
 <details>
-<summary><b>2. 圆桌控制器（<code>skills/codex-roundtable/scripts/roundtable_ctl.py</code>）— 6 个子命令与示例</b></summary>
+<summary><b>2. 圆桌控制器（<code>skills/codex-roundtable/scripts/roundtable_ctl.py</code>）— 7 个子命令与示例</b></summary>
 
 <br>
 
 | 子命令 | 功能说明 |
 | :--- | :--- |
 | `init` | 在当前 `Conversation` 初始化三桶圆桌台账（`ledger.json` + `ledger.md`）。 |
-| `show` | 单次调用恢复完整台账摘要（在 `/compact` 压缩上下文后可立即找回全部状态）。 |
-| `update` | 更新活跃 `Codex Thread` ID、累计输入 Token 水位与三桶条目（已核实事实、可证伪主张、规范性权衡与锁定决策）。 |
-| `rotate-check` | 检查是否因大议题切换或累计输入 ≥ 1,000,000 Token 建议轮换全新 `--fresh` `Codex Thread` 并输出种子摘要。 |
+| `show` | 单次调用恢复完整台账摘要（跨 `/btw` 升级与 `/compact` 均支持会话 ID 别名自动寻址）。 |
+| `update` | 更新活跃 `Codex Thread` ID、真实上下文占用（`--context-tokens`/`--context-window`）或净增量 Token（`--add-net-input-tokens`）与三桶条目。 |
+| `rotate-check` | 检查是否因大议题切换、上下文占用 ≥ 70% 或累计净输入 ≥ 1,000,000 Token 建议轮换全新 `--fresh` `Codex Thread`。 |
 | `spawn` | 生成 `handoff_brief.md` 并调用 `ConversationService` 创建独立圆桌 `Conversation`（离线时自动降级输出可复制交接块）。 |
-| `resolve` | 生成定稿 `resolution_brief.md`，输出返回父 `Conversation` 的 `conversation://<parent-id>` 链接及 `--fresh` 审查命令。 |
+| `reopen` | 将已结案台账重新打开为 `active`，便于实施前按最新讨论修订决议。 |
+| `resolve` | 归档未决权衡项、生成定稿 `resolution_brief.md`（支持 `--standalone` 抑制回链并保留父血缘、`--replace-decisions` 原地修订、`--base`/`--files` 指定复核目标），并输出 `--fresh` 审查命令。 |
 
 ```bash
 RT_CTL="$HOME/.gemini/config/plugins/antigravity-codex-plugin/skills/codex-roundtable/scripts/roundtable_ctl.py"
@@ -221,6 +222,7 @@ python3 "$RT_CTL" resolve --roundtable-id <id> --decision "--write 默认在隔�
 - **写操作默认隔离 Worktree**：`--write` 默认在独立临时 Git Worktree 中修改并登记于 `meta.json`，非 Git 目录未显式附加 `--in-place` 会立即报错拒绝。
 - **标准输入 / 文件句柄传参**：所有提示词均经由 `stdin` 或 `--prompt-file` 传输，避免多行代码、引号与公式在 Shell 拼接时损坏。
 - **进程组原子回收**：子进程运行在独立会话进程组（`start_new_session=True`），`cancel` 或中断信号会完整清理整棵进程树。
+- **实时观测与 Codex 桌面端可见性**：运行期间 `thread_id`、`progress` 进度计数与非致命 `warnings` 会实时写入 `meta.json`（原始事件流写入 `events.jsonl`）。由于 Codex 桌面端侧栏默认过滤无头批处理 `codex exec`（`source='exec'`），如需在服务器终端查看或接管，请运行 `codex resume --include-non-interactive` 或 `codex resume <thread_id>`。
 
 </details>
 
@@ -230,5 +232,5 @@ python3 "$RT_CTL" resolve --roundtable-id <id> --decision "--write 默认在隔�
 
 - **领域词汇表**：[GLOSSARY.md](GLOSSARY.md) — 定义六大核心统一语言术语（`Conversation`、`Codex Thread`、`Neutral Brief`、`Backstage Cross-Check`、`Roundtable Ledger`、`Resolution Brief`）。
 - **架构决策记录**：[docs/adr/](docs/adr/) — [ADR 0001](docs/adr/0001-cli-companion-over-sync-mcp.md)（零依赖 CLI 伴生运行器）与 [ADR 0002](docs/adr/0002-evidence-gated-roundtable-and-fresh-review.md)（证据门控幕后核验与 `--fresh` 审查）。
-- **自动化测试**：运行 `python3 -m pytest -v`（45 项测试覆盖插件清单、异步运行器、圆桌控制器及隔离 `$HOME` 安装/卸载/恢复流程）。
+- **自动化测试**：运行 `python3 -m pytest -v`（48 项测试覆盖插件清单、异步运行器、圆桌控制器及隔离 `$HOME` 安装/卸载/恢复流程）。
 - **开源协议**：[MIT](LICENSE) © 2026 Shuieng

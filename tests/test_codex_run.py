@@ -1086,11 +1086,12 @@ def test_cleanup_removes_delegated_worktrees_prunes_branches_and_protects_active
     wt_a, wt_b, wt_c = [Path(m["worktree_path"]) for m in metas]
     br_a, br_b, br_c = [m["worktree_branch"] for m in metas]
 
-    # Mark run_c as actively running with a live PID
+    # Mark run_c as actively running with a live PID (drop stale child pid_start_id so identity check matches)
     meta_c_path = run_dirs[2] / "meta.json"
     meta_c_data = json.loads(meta_c_path.read_text(encoding="utf-8"))
     meta_c_data["status"] = "running"
     meta_c_data["pid"] = os.getpid()
+    meta_c_data.pop("pid_start_id", None)
     meta_c_path.write_text(json.dumps(meta_c_data, indent=2), encoding="utf-8")
 
     # 1. `cleanup <run_a>` removes dirty worktree, prunes worktree metadata, deletes temp branch, updates meta.json
@@ -2046,4 +2047,352 @@ def test_cancel_skips_recycled_pids_and_cleanup_respects_git_worktree_lock(tmp_p
     res_clean_unlocked = run_cli(["cleanup", wt_run_id], env=env)
     assert res_clean_unlocked.returncode == 0, res_clean_unlocked.stderr
     assert not wt_path.exists()
+
+
+def test_telemetry_warnings_live_meta_and_rollout_context_usage(tmp_path: Path) -> None:
+    import time
+
+    home = tmp_path / "home"
+    home.mkdir()
+    cache_dir = tmp_path / "cache"
+    cfg_path = home / ".codex" / "config.toml"
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg_path.write_text('model = "gpt-6.2-sol"\nmodel_reasoning_effort = "high"\n', encoding="utf-8")
+
+    # Create a matching rollout file with realistic 10-step cache hits vs final context occupancy
+    tid = "01a22ffe-46c7-7f30-a2f1-2e0e7f82a0a2"
+    rollout_dir = home / ".codex" / "sessions" / "2026" / "12" / "01"
+    rollout_dir.mkdir(parents=True, exist_ok=True)
+    rollout_file = rollout_dir / f"rollout-2026-12-01T13-05-25-{tid}.jsonl"
+    rollout_file.write_text(
+        "\n".join(
+            [
+                json.dumps({"type": "session_meta", "payload": {"id": tid}}),
+                json.dumps({"type": "turn_context", "payload": {"model": "gpt-6.2-sol"}}),
+                json.dumps(
+                    {
+                        "type": "event_msg",
+                        "payload": {
+                            "type": "token_count",
+                            "info": {
+                                "total_token_usage": {
+                                    "input_tokens": 909717,
+                                    "cached_input_tokens": 765824,
+                                    "output_tokens": 12544,
+                                    "reasoning_output_tokens": 2543,
+                                },
+                                "last_token_usage": {
+                                    "input_tokens": 154786,
+                                    "cached_input_tokens": 149888,
+                                    "output_tokens": 6865,
+                                },
+                                "model_context_window": 828400,
+                            },
+                        },
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    # Custom fake codex that emits thread.started + item.error + progress message, sleeps briefly
+    # so we can verify live meta.json updates, then emits final agent_message + turn.completed
+    slow_codex = write_executable(
+        home / ".local" / "bin" / "codex",
+        f"""#!{sys.executable}
+import json, os, sys, time
+from pathlib import Path
+argv = sys.argv[1:]
+if "--version" in argv:
+    print("codex-cli 0.172.0")
+    sys.exit(0)
+_ = sys.stdin.read()
+exit_code = int(os.environ.get("TEST_EXIT_CODE", "0"))
+print(json.dumps({{"type": "thread.started", "thread_id": {tid!r}}}), flush=True)
+print(json.dumps({{"type": "item.completed", "item": {{"id": "item_0", "type": "error", "message": "Configured service tier ultrafast is not supported"}}}}), flush=True)
+print(json.dumps({{"type": "item.completed", "item": {{"id": "item_1", "type": "agent_message", "text": "Intermediate progress chatter"}}}}), flush=True)
+print(json.dumps({{"type": "item.completed", "item": {{"id": "item_2", "type": "command_execution", "command": "ls", "exit_code": 0}}}}), flush=True)
+delay = float(os.environ.get("TEST_DELAY", "0"))
+if delay > 0:
+    time.sleep(delay)
+if exit_code != 0:
+    sys.exit(exit_code)
+print(json.dumps({{"type": "item.completed", "item": {{"id": "item_3", "type": "agent_message", "text": "Final concise answer"}}}}), flush=True)
+print(json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 909717, "cached_input_tokens": 765824, "cache_write_input_tokens": 0, "output_tokens": 12544, "reasoning_output_tokens": 2543}}}}), flush=True)
+sys.exit(0)
+""",
+    )
+
+    env = {
+        "HOME": str(home),
+        "PATH": f"{slow_codex.parent}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+        "CODEX_DELEGATE_CACHE_DIR": str(cache_dir),
+        "TEST_DELAY": "1.2",
+    }
+
+    # 1. Start async and verify live meta.json gets thread_id + progress + effective model WHILE RUNNING
+    proc = subprocess.Popen(
+        [sys.executable, str(SCRIPT_PATH), "start", "-"],
+        env=env,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    assert proc.stdin is not None
+    proc.stdin.write("Inspect telemetry")
+    proc.stdin.close()
+
+    live_tid_seen = None
+    live_model_seen = None
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline and proc.poll() is None:
+        metas = list((cache_dir / "runs").glob("*/meta.json")) if (cache_dir / "runs").is_dir() else []
+        if metas:
+            try:
+                m = json.loads(metas[0].read_text(encoding="utf-8"))
+                if m.get("status") == "running" and m.get("thread_id") == tid:
+                    live_tid_seen = m["thread_id"]
+                    live_model_seen = m.get("model")
+                    break
+            except (OSError, json.JSONDecodeError):
+                pass
+        time.sleep(0.05)
+
+    assert proc.stdout is not None and proc.stderr is not None
+    proc.wait(timeout=15)
+    stdout = proc.stdout.read()
+    stderr = proc.stderr.read()
+    assert proc.returncode == 0, stderr
+    assert live_tid_seen == tid, "meta.json must populate thread_id live before process exits"
+    assert live_model_seen == "gpt-6.2-sol", "meta.json must resolve effective model from config.toml"
+
+    run_id = extract_run_id(stdout)
+    header = stdout.splitlines()[0]
+    assert "tokens(in=909717, cached=765824, out=12544)" in header
+    assert "net_in=143893" in header
+    assert "ctx=154786/828400" in header
+    assert "warnings=1" in header
+
+    meta = json.loads((cache_dir / "runs" / run_id / "meta.json").read_text(encoding="utf-8"))
+    assert meta["model"] == "gpt-6.2-sol"
+    assert meta["errors"] == []
+    assert meta["warnings"] == ["Configured service tier ultrafast is not supported"]
+    assert meta["net_new_input_tokens"] == 143893
+    assert meta["token_usage"]["reasoning_output_tokens"] == 2543
+    assert meta["context_usage"]["context_tokens"] == 154786
+    assert meta["context_usage"]["context_window"] == 828400
+    assert meta["progress"]["completed_commands"] == 1
+
+    # -o fallback must keep only the final agent_message, not intermediate progress chatter
+    last_msg = (cache_dir / "runs" / run_id / "last_message.md").read_text(encoding="utf-8")
+    assert last_msg == "Final concise answer"
+
+    # 2. On nonzero exit where error only appeared as item.completed(type="error"), surface it in meta["errors"]
+    res_fail = run_cli(["start"], env={**env, "TEST_DELAY": "0", "TEST_EXIT_CODE": "1"}, input_text="Fail check")
+    assert res_fail.returncode == 1
+    fail_run_id = extract_run_id(res_fail.stdout)
+    fail_meta = json.loads((cache_dir / "runs" / fail_run_id / "meta.json").read_text(encoding="utf-8"))
+    assert "Configured service tier ultrafast is not supported" in fail_meta["errors"]
+
+
+def test_fresh_memory_isolation_untracked_adversarial_review_and_security_hardening(tmp_path: Path) -> None:
+    import socket
+    import xml.etree.ElementTree as ET
+
+    home = tmp_path / "home"
+    home.mkdir()
+    cache_dir = tmp_path / "cache"
+    capture_file = tmp_path / "capture.json"
+    fake_codex = make_fake_codex(home / ".local" / "bin" / "codex")
+    repo_dir = init_git_repo(tmp_path / "repo")
+
+    env = {
+        "HOME": str(home),
+        "PATH": f"{fake_codex.parent}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+        "CODEX_DELEGATE_CACHE_DIR": str(cache_dir),
+        "FAKE_CODEX_CAPTURE": str(capture_file),
+    }
+
+    # 1. `start --fresh` disables Codex persistent memories by default; `--with-memories` opts back in;
+    # plain `start` does not inject memory-disable overrides.
+    r_plain = run_cli(["start", "--cwd", str(repo_dir)], env=env, input_text="Plain start")
+    assert r_plain.returncode == 0, r_plain.stderr
+    plain_argv = json.loads(capture_file.read_text(encoding="utf-8"))["argv"]
+    assert "features.memories=false" not in plain_argv
+    plain_meta = json.loads((cache_dir / "runs" / extract_run_id(r_plain.stdout) / "meta.json").read_text(encoding="utf-8"))
+    assert plain_meta["memories_disabled"] is False
+
+    r_fresh = run_cli(["start", "--fresh", "--cwd", str(repo_dir)], env=env, input_text="Fresh blind start")
+    assert r_fresh.returncode == 0, r_fresh.stderr
+    fresh_argv = json.loads(capture_file.read_text(encoding="utf-8"))["argv"]
+    assert "features.memories=false" in fresh_argv
+    assert "memories.use_memories=false" in fresh_argv
+    assert "memories.generate_memories=false" in fresh_argv
+    fresh_meta = json.loads((cache_dir / "runs" / extract_run_id(r_fresh.stdout) / "meta.json").read_text(encoding="utf-8"))
+    assert fresh_meta["memories_disabled"] is True
+
+    r_optin = run_cli(
+        ["start", "--fresh", "--with-memories", "--cwd", str(repo_dir)],
+        env=env,
+        input_text="Fresh with opt-in memories",
+    )
+    assert r_optin.returncode == 0, r_optin.stderr
+    optin_argv = json.loads(capture_file.read_text(encoding="utf-8"))["argv"]
+    assert "features.memories=false" not in optin_argv
+    optin_meta = json.loads((cache_dir / "runs" / extract_run_id(r_optin.stdout) / "meta.json").read_text(encoding="utf-8"))
+    assert optin_meta["memories_disabled"] is False
+
+    # 2. `adversarial-review --files` disables memories and detects untracked (`??`) target files cleanly
+    untracked_doc = repo_dir / "docs" / "draft_plan.md"
+    untracked_doc.parent.mkdir(parents=True, exist_ok=True)
+    untracked_doc.write_text("# Draft Plan\n", encoding="utf-8")
+    spec_file = tmp_path / "brief.md"
+    spec_file.write_text("# Resolution Brief\n- Keep Section 3.1 flat\n", encoding="utf-8")
+
+    r_adv = run_cli(
+        [
+            "adversarial-review",
+            "--fresh",
+            "--spec",
+            str(spec_file),
+            "--files",
+            "docs/draft_plan.md",
+            "--cwd",
+            str(repo_dir),
+        ],
+        env=env,
+    )
+    assert r_adv.returncode == 0, r_adv.stderr
+    adv_captured = json.loads(capture_file.read_text(encoding="utf-8"))
+    assert "features.memories=false" in adv_captured["argv"]
+    adv_xml = ET.fromstring(f"<root>\n{adv_captured['stdin']}\n</root>")
+    diff_scope_el = adv_xml.find("./review_target/diff_scope")
+    target_files_el = adv_xml.find("./review_target/target_files")
+    assert diff_scope_el is not None and diff_scope_el.text is not None
+    assert target_files_el is not None and target_files_el.text is not None
+    assert "docs/draft_plan.md" in target_files_el.text
+    assert "untracked" in diff_scope_el.text.lower()
+    adv_meta = json.loads((cache_dir / "runs" / extract_run_id(r_adv.stdout) / "meta.json").read_text(encoding="utf-8"))
+    assert adv_meta["memories_disabled"] is True
+    assert adv_meta["untracked_targets"] == ["docs/draft_plan.md"]
+
+    # 3. Hardened FORBIDDEN_CONFIG_KEYS rejects sandbox_workspace_write & profile overrides,
+    # and --fresh rejects -c overrides trying to silently re-enable memories
+    for bad_cfg in (
+        'sandbox_workspace_write.writable_roots=["/"]',
+        "sandbox_workspace_write.network_access=true",
+        'profile="unsafe_admin"',
+        'sandbox_custom="bypass"',
+    ):
+        r_bad = run_cli(["start", "-c", bad_cfg, "--cwd", str(repo_dir)], env=env, input_text="Blocked")
+        assert r_bad.returncode == 2, f"Expected config override {bad_cfg!r} to be rejected"
+
+    r_mem_bypass = run_cli(
+        ["start", "--fresh", "-c", "memories.use_memories=true", "--cwd", str(repo_dir)],
+        env=env,
+        input_text="Memory bypass attempt",
+    )
+    assert r_mem_bypass.returncode == 2, "Expected --fresh -c memories override to be rejected"
+
+    # 4. Proxy env parser expands $VAR / ${VAR} references safely
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    port = srv.getsockname()[1]
+    try:
+        proxy_env_file = home / ".config" / "codex" / "clash-proxy.env"
+        proxy_env_file.parent.mkdir(parents=True, exist_ok=True)
+        proxy_env_file.write_text(
+            f'export BASE_PROXY="http://127.0.0.1:{port}"\nexport HTTPS_PROXY="$BASE_PROXY"\n',
+            encoding="utf-8",
+        )
+        res_st = run_cli(["status"], env={**env, "CODEX_BIN": ""})
+        assert res_st.returncode == 0, res_st.stderr
+        st_data = json.loads(res_st.stdout)
+        assert st_data["proxy_url"] == f"http://127.0.0.1:{port}"
+        assert st_data["proxy_reachable"] is True
+    finally:
+        srv.close()
+
+    # 5. Cleanup does NOT treat a stale worktree with a recycled PID (mismatched pid_start_id) as active
+    r_wt = run_cli(["start", "--write", "--cwd", str(repo_dir)], env=env, input_text="Make worktree")
+    assert r_wt.returncode == 0, r_wt.stderr
+    wt_rid = extract_run_id(r_wt.stdout)
+    wt_meta_path = cache_dir / "runs" / wt_rid / "meta.json"
+    bystander = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    try:
+        wt_meta = json.loads(wt_meta_path.read_text(encoding="utf-8"))
+        wt_meta["status"] = "running"
+        wt_meta["pid"] = bystander.pid
+        wt_meta["pid_start_id"] = "proc_starttime:0"
+        wt_meta["runner_pid"] = bystander.pid
+        wt_meta["runner_start_id"] = "proc_starttime:0"
+        wt_meta_path.write_text(json.dumps(wt_meta, indent=2), encoding="utf-8")
+
+        r_clean = run_cli(["cleanup", wt_rid], env=env)
+        assert r_clean.returncode == 0, f"Recycled PID should not block cleanup: {r_clean.stderr}"
+        assert not (cache_dir / "worktrees" / wt_rid).exists()
+    finally:
+        bystander.terminate()
+        bystander.wait(timeout=3)
+
+    # 6. `cancel` TOCTOU guard: if the runner finishes with `status="succeeded"` while cancel waits,
+    # cancel MUST NOT overwrite the terminal `succeeded` status with `cancelled`.
+    race_rid = "20261201T000000Z-start-race0001"
+    race_dir = cache_dir / "runs" / race_rid
+    race_dir.mkdir(parents=True)
+    race_meta_path = race_dir / "meta.json"
+    finisher = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import json, signal, time; "
+                "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                "time.sleep(0.2); "
+                f"p = {str(race_meta_path)!r}; "
+                "d = json.loads(open(p).read()); "
+                "d['status'] = 'succeeded'; d['exit_code'] = 0; "
+                "open(p, 'w').write(json.dumps(d))"
+            ),
+        ]
+    )
+    try:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("codex_run_mod", str(SCRIPT_PATH))
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        fin_start_id = mod.get_process_start_id(finisher.pid)
+        race_meta_path.write_text(
+            json.dumps(
+                {
+                    "run_id": race_rid,
+                    "subcommand": "start",
+                    "status": "running",
+                    "runner_pid": finisher.pid,
+                    "runner_start_id": fin_start_id,
+                    "pid": None,
+                    "pid_start_id": None,
+                    "pgid": None,
+                    "errors": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+        r_race = run_cli(["cancel", race_rid], env=env)
+        assert r_race.returncode == 0, r_race.stderr
+        race_out = json.loads(r_race.stdout)
+        assert race_rid in race_out["already_finished"]
+        assert race_rid not in race_out["cancelled"]
+        final_race_meta = json.loads(race_meta_path.read_text(encoding="utf-8"))
+        assert final_race_meta["status"] == "succeeded"
+    finally:
+        finisher.wait(timeout=5)
+
+
 

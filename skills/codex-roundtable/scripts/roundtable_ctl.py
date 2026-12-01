@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT_TOKEN_THRESHOLD = 1_000_000
+DEFAULT_CONTEXT_UTILIZATION_THRESHOLD = 0.70
 VALID_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 SELF_SCRIPT_PATH = Path(__file__).resolve()
 CODEX_RUN_PATH = SELF_SCRIPT_PATH.parents[2] / "codex-delegate" / "scripts" / "codex_run.py"
@@ -75,6 +76,8 @@ def format_bullet_list(items: list[str], empty_label: str = "_(none yet)_") -> s
 
 def render_ledger_markdown(ledger: dict[str, Any]) -> str:
     reasons = ", ".join(ledger.get("rotate_reasons") or []) or "none"
+    ctx_tokens = ledger.get("context_tokens")
+    ctx_window = ledger.get("context_window")
     lines = [
         f"# Roundtable Ledger: {ledger['roundtable_id']}",
         "",
@@ -85,23 +88,42 @@ def render_ledger_markdown(ledger: dict[str, Any]) -> str:
         f"- **Active Codex Thread ID**: {ledger.get('codex_thread_id') or 'none'}",
         f"- **Round**: {ledger.get('round_count', 0)}",
         f"- **Cumulative Input Tokens**: {ledger.get('cumulative_input_tokens', 0)} / {ledger.get('token_threshold', DEFAULT_TOKEN_THRESHOLD)}",
-        f"- **Rotate Recommended**: {'yes' if ledger.get('rotate_recommended') else 'no'} ({reasons})",
-        f"- **Updated At**: {ledger.get('updated_at', '')}",
-        "",
-        "## 1. Verified Facts",
-        format_bullet_list(ledger.get("verified_facts") or []),
-        "",
-        "## 2. Falsifiable Technical Claims",
-        format_bullet_list(ledger.get("falsifiable_claims") or []),
-        "",
-        "## 3. Normative Trade-offs & Locked Decisions",
-        "### Open Normative Trade-offs",
-        format_bullet_list(ledger.get("normative_tradeoffs") or []),
-        "",
-        "### Locked Decisions",
-        format_bullet_list(ledger.get("locked_decisions") or []),
-        "",
     ]
+    if isinstance(ctx_tokens, int) and isinstance(ctx_window, int) and ctx_window > 0:
+        pct = (ctx_tokens / ctx_window) * 100.0
+        lines.append(f"- **Context Occupancy**: {ctx_tokens} / {ctx_window} ({pct:.1f}%)")
+    lines.extend(
+        [
+            f"- **Rotate Recommended**: {'yes' if ledger.get('rotate_recommended') else 'no'} ({reasons})",
+            f"- **Updated At**: {ledger.get('updated_at', '')}",
+            "",
+            "## 1. Verified Facts",
+            format_bullet_list(ledger.get("verified_facts") or []),
+            "",
+            "## 2. Falsifiable Technical Claims",
+            format_bullet_list(ledger.get("falsifiable_claims") or []),
+            "",
+            "## 3. Normative Trade-offs & Locked Decisions",
+            "### Open Normative Trade-offs",
+            format_bullet_list(ledger.get("normative_tradeoffs") or []),
+            "",
+        ]
+    )
+    if ledger.get("resolved_tradeoffs"):
+        lines.extend(
+            [
+                "### Resolved Trade-offs",
+                format_bullet_list(ledger["resolved_tradeoffs"]),
+                "",
+            ]
+        )
+    lines.extend(
+        [
+            "### Locked Decisions",
+            format_bullet_list(ledger.get("locked_decisions") or []),
+            "",
+        ]
+    )
     return "\n".join(lines)
 
 
@@ -145,26 +167,65 @@ def new_ledger_record(
         "created_at": now,
         "updated_at": now,
         "parent_conversation_id": parent_conversation_id or None,
+        "origin_parent_conversation_id": None,
+        "standalone": False,
         "conversation_id": conversation_id or None,
+        "conversation_id_aliases": [],
         "codex_thread_id": codex_thread_id or None,
         "previous_codex_thread_ids": [],
         "round_count": 0,
         "cumulative_input_tokens": 0,
         "lifetime_input_tokens": 0,
+        "lifetime_billed_input_tokens": 0,
         "token_threshold": token_threshold,
+        "context_tokens": None,
+        "context_window": None,
+        "context_utilization_threshold": DEFAULT_CONTEXT_UTILIZATION_THRESHOLD,
         "pending_topic_shift": None,
         "rotate_recommended": False,
         "rotate_reasons": [],
         "verified_facts": [],
         "falsifiable_claims": [],
         "normative_tradeoffs": [],
+        "resolved_tradeoffs": [],
         "locked_decisions": [],
         "rejected_alternatives": [],
         "affected_scope": [],
         "verification_criteria": [],
+        "resolution_summary": None,
+        "review_base": None,
+        "review_files": [],
         "handoff_brief_path": None,
         "resolution_brief_path": None,
     }
+
+
+def sync_conversation_id(ledger: dict[str, Any], explicit_conv: str | None = None) -> bool:
+    current = ledger.get("conversation_id")
+    aliases = list(ledger.get("conversation_id_aliases") or [])
+
+    if explicit_conv is not None:
+        cleaned = explicit_conv.strip() or None
+        if cleaned == current:
+            return False
+        if current and current not in aliases:
+            aliases.append(current)
+        ledger["conversation_id_aliases"] = aliases
+        ledger["conversation_id"] = cleaned
+        return True
+
+    env_conv = os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "").strip()
+    if not env_conv:
+        return False
+    if env_conv in (ledger.get("parent_conversation_id"), ledger.get("origin_parent_conversation_id")):
+        return False
+    if env_conv == current or env_conv in aliases:
+        return False
+    if current and current not in aliases:
+        aliases.append(current)
+    ledger["conversation_id_aliases"] = aliases
+    ledger["conversation_id"] = env_conv
+    return True
 
 
 def resolve_existing_roundtable_dir(
@@ -190,7 +251,7 @@ def resolve_existing_roundtable_dir(
                     data = json.loads(lj.read_text(encoding="utf-8"))
                 except json.JSONDecodeError:
                     continue
-                if data.get("conversation_id") == conv_id:
+                if data.get("conversation_id") == conv_id or conv_id in (data.get("conversation_id_aliases") or []):
                     matches.append((str(data.get("updated_at", "")), candidate))
         if matches:
             matches.sort(key=lambda item: item[0], reverse=True)
@@ -239,7 +300,23 @@ def evaluate_rotation(
         else int(ledger.get("token_threshold") or DEFAULT_TOKEN_THRESHOLD)
     )
     tokens = int(ledger.get("cumulative_input_tokens") or 0)
+    ctx_tokens = ledger.get("context_tokens")
+    ctx_window = ledger.get("context_window")
+    ctx_util_threshold = float(
+        ledger.get("context_utilization_threshold") or DEFAULT_CONTEXT_UTILIZATION_THRESHOLD
+    )
     reasons: list[str] = []
+    if (
+        threshold_override is None
+        and isinstance(ctx_tokens, int)
+        and isinstance(ctx_window, int)
+        and ctx_window > 0
+    ):
+        util = ctx_tokens / ctx_window
+        if util >= ctx_util_threshold:
+            reasons.append(
+                f"context_utilization {ctx_tokens}/{ctx_window} ({util * 100:.1f}%) >= {ctx_util_threshold * 100:.0f}%"
+            )
     if tokens >= threshold:
         reasons.append(f"cumulative_input_tokens {tokens} >= threshold {threshold}")
     pending_shift = ledger.get("pending_topic_shift")
@@ -275,6 +352,8 @@ def render_seed_summary(ledger: dict[str, Any], next_topic: str | None = None) -
 
 
 def cmd_init(args: argparse.Namespace, cache_root: Path) -> int:
+    if args.token_threshold <= 0:
+        raise ValueError("--token-threshold must be > 0")
     topic = (args.topic or "General Roundtable").strip() or "General Roundtable"
     rt_id = (
         validate_roundtable_id(args.roundtable_id)
@@ -321,10 +400,13 @@ def cmd_show(args: argparse.Namespace, cache_root: Path) -> int:
     target_id = args.roundtable_id or args.roundtable_id_pos
     explicit_conv = (args.conversation_id or "").strip() or None
     rt_dir = resolve_existing_roundtable_dir(cache_root, target_id, fallback_conv_id=explicit_conv)
-    ledger = load_ledger(rt_dir)
-    if explicit_conv and ledger.get("conversation_id") != explicit_conv:
-        ledger["conversation_id"] = explicit_conv
-        save_ledger(rt_dir, ledger)
+    if explicit_conv:
+        with ledger_lock(rt_dir):
+            ledger = load_ledger(rt_dir)
+            if sync_conversation_id(ledger, explicit_conv):
+                save_ledger(rt_dir, ledger)
+    else:
+        ledger = load_ledger(rt_dir)
     if args.json:
         print(json.dumps(ledger, indent=2, ensure_ascii=False))
         return 0
@@ -336,7 +418,10 @@ def cmd_show(args: argparse.Namespace, cache_root: Path) -> int:
     if ledger.get("handoff_brief_path"):
         print(f"handoff_brief: {ledger['handoff_brief_path']}")
     if ledger.get("resolution_brief_path"):
-        print(f"resolution_brief: {ledger['resolution_brief_path']}")
+        if ledger.get("status") != "resolved":
+            print(f"resolution_brief (stale - reopened): {ledger['resolution_brief_path']}")
+        else:
+            print(f"resolution_brief: {ledger['resolution_brief_path']}")
     return 0
 
 
@@ -350,26 +435,47 @@ def cmd_update(args: argparse.Namespace, cache_root: Path) -> int:
 def _cmd_update_locked(args: argparse.Namespace, rt_dir: Path) -> int:
     ledger = load_ledger(rt_dir)
 
+    if ledger.get("status") == "resolved":
+        if getattr(args, "reopen", False):
+            ledger["status"] = "active"
+        else:
+            raise ValueError(
+                "Roundtable ledger is already resolved; run 'reopen' or pass --reopen before updating."
+            )
+
     if args.token_threshold is not None:
         if args.token_threshold <= 0:
             raise ValueError("--token-threshold must be > 0")
         ledger["token_threshold"] = args.token_threshold
 
+    token_update_flags = sum(
+        flag is not None for flag in (args.input_tokens, args.add_input_tokens, args.add_net_input_tokens)
+    )
+    if token_update_flags > 1:
+        raise ValueError("Cannot combine --input-tokens, --add-input-tokens, and --add-net-input-tokens.")
     if args.input_tokens is not None and args.input_tokens < 0:
         raise ValueError("--input-tokens must be >= 0")
     if args.add_input_tokens is not None and args.add_input_tokens < 0:
         raise ValueError("--add-input-tokens must be >= 0")
+    if args.add_net_input_tokens is not None and args.add_net_input_tokens < 0:
+        raise ValueError("--add-net-input-tokens must be >= 0")
+    if args.add_billed_input_tokens is not None and args.add_billed_input_tokens < 0:
+        raise ValueError("--add-billed-input-tokens must be >= 0")
+    if args.context_tokens is not None and args.context_tokens < 0:
+        raise ValueError("--context-tokens must be >= 0")
+    if args.context_window is not None and args.context_window <= 0:
+        raise ValueError("--context-window must be > 0")
+    if args.context_utilization_threshold is not None and not (0.0 < args.context_utilization_threshold <= 1.0):
+        raise ValueError("--context-utilization-threshold must be in (0, 1].")
 
     if args.topic:
         ledger["topic"] = args.topic.strip()
-    if args.conversation_id is not None:
-        ledger["conversation_id"] = args.conversation_id.strip() or None
-    elif ledger.get("conversation_id") is None:
-        env_conv = os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "").strip()
-        if env_conv and env_conv != ledger.get("parent_conversation_id"):
-            ledger["conversation_id"] = env_conv
     if args.parent_conversation_id is not None:
-        ledger["parent_conversation_id"] = args.parent_conversation_id.strip() or None
+        new_parent = args.parent_conversation_id.strip() or None
+        if new_parent is None and ledger.get("parent_conversation_id") and not ledger.get("origin_parent_conversation_id"):
+            ledger["origin_parent_conversation_id"] = ledger["parent_conversation_id"]
+        ledger["parent_conversation_id"] = new_parent
+    sync_conversation_id(ledger, args.conversation_id)
 
     if args.codex_thread_id is not None:
         new_tid = args.codex_thread_id.strip() or None
@@ -390,6 +496,7 @@ def _cmd_update_locked(args: argparse.Namespace, rt_dir: Path) -> int:
 
     if args.rotated:
         ledger["cumulative_input_tokens"] = 0
+        ledger["context_tokens"] = None
         ledger["pending_topic_shift"] = None
 
     if args.input_tokens is not None:
@@ -401,6 +508,22 @@ def _cmd_update_locked(args: argparse.Namespace, rt_dir: Path) -> int:
     if args.add_input_tokens is not None:
         ledger["cumulative_input_tokens"] = int(ledger.get("cumulative_input_tokens") or 0) + args.add_input_tokens
         ledger["lifetime_input_tokens"] = int(ledger.get("lifetime_input_tokens") or 0) + args.add_input_tokens
+
+    if args.add_net_input_tokens is not None:
+        ledger["cumulative_input_tokens"] = int(ledger.get("cumulative_input_tokens") or 0) + args.add_net_input_tokens
+        ledger["lifetime_input_tokens"] = int(ledger.get("lifetime_input_tokens") or 0) + args.add_net_input_tokens
+
+    if args.add_billed_input_tokens is not None:
+        ledger["lifetime_billed_input_tokens"] = (
+            int(ledger.get("lifetime_billed_input_tokens") or 0) + args.add_billed_input_tokens
+        )
+
+    if args.context_tokens is not None:
+        ledger["context_tokens"] = args.context_tokens
+    if args.context_window is not None:
+        ledger["context_window"] = args.context_window
+    if args.context_utilization_threshold is not None:
+        ledger["context_utilization_threshold"] = args.context_utilization_threshold
 
     if args.new_topic is not None and args.new_topic is not False:
         if isinstance(args.new_topic, str) and args.new_topic.strip():
@@ -513,7 +636,7 @@ def cmd_rotate_check(args: argparse.Namespace, cache_root: Path) -> int:
     print(f"cumulative_input_tokens: {ledger.get('cumulative_input_tokens', 0)} / {effective_threshold}")
     if rotate:
         print(f"reasons: {'; '.join(reasons)}")
-        print("action: Start a --fresh Codex Thread via codex_run.py start seeded with the summary below, then run update --rotated --codex-thread-id <new-id>.")
+        print("action: Start a --fresh Codex Thread via codex_run.py start --fresh seeded with the summary below, then run update --rotated --codex-thread-id <new-id>.")
     print("")
     print("--- SEED SUMMARY ---")
     print(seed_summary)
@@ -560,7 +683,7 @@ def render_handoff_brief(
         "## Protocol Bootstrap",
         "1. Activate the `codex-roundtable` skill and match the user's conversation language.",
         f'2. Recover ledger state and bind this Conversation: `python3 {q_self}{cache_flag} show --roundtable-id {q_rt} --conversation-id "$ANTIGRAVITY_CONVERSATION_ID"`',
-        f"3. Frame Round 1 as an unbiased `Neutral Brief` via `python3 {q_codex} start --cwd <repo_root> --prompt-file <neutral_brief.md>` while investigating primary sources independently in parallel.",
+        f"3. Frame Round 1 as an unbiased `Neutral Brief` via `python3 {q_codex} start --fresh --cwd <repo_root> --prompt-file <neutral_brief.md>` while investigating primary sources independently in parallel.",
         f"4. When settled, run `python3 {q_self}{cache_flag} resolve --roundtable-id {q_rt}` to emit `resolution_brief.md` and return to the parent Conversation.",
         "",
     ]
@@ -601,10 +724,31 @@ def cmd_spawn(args: argparse.Namespace, cache_root: Path) -> int:
         or None
     )
 
+    # Validate and read external context file before mutating or saving any ledger state
+    question_parts: list[str] = []
+    if args.question:
+        question_parts.append(args.question.strip())
+    if args.context_file:
+        question_parts.append(Path(args.context_file).read_text(encoding="utf-8").strip())
+    question_text = "\n\n".join(p for p in question_parts if p)
+
+    custom_cache = bool(
+        getattr(args, "sub_cache_dir", None)
+        or getattr(args, "top_cache_dir", None)
+        or os.environ.get("CODEX_DELEGATE_CACHE_DIR", "").strip()
+    )
+
     if raw_id:
         rt_id = validate_roundtable_id(raw_id)
         rt_dir = cache_root / "roundtables" / rt_id
-        if (rt_dir / "ledger.json").is_file():
+    else:
+        topic_seed = (args.topic or args.title or "Three-Way Roundtable").strip()
+        rt_id = generate_roundtable_id(topic_seed)
+        rt_dir = cache_root / "roundtables" / rt_id
+
+    brief_path = rt_dir / "handoff_brief.md"
+    with ledger_lock(rt_dir):
+        if raw_id and (rt_dir / "ledger.json").is_file():
             ledger = load_ledger(rt_dir)
             if args.topic:
                 ledger["topic"] = args.topic.strip()
@@ -621,45 +765,20 @@ def cmd_spawn(args: argparse.Namespace, cache_root: Path) -> int:
                 parent_conversation_id=parent_conv,
                 codex_thread_id=None,
             )
-    else:
-        topic = (args.topic or args.title or "Three-Way Roundtable").strip()
-        rt_id = generate_roundtable_id(topic)
-        rt_dir = cache_root / "roundtables" / rt_id
-        ledger = new_ledger_record(
-            roundtable_id=rt_id,
-            topic=topic,
-            conversation_id=None,
-            parent_conversation_id=parent_conv,
-            codex_thread_id=None,
+
+        brief_content = render_handoff_brief(
+            ledger=ledger,
+            question=question_text,
+            evidence_items=clean_items(args.evidence),
+            scope_items=clean_items(args.scope),
+            cache_root=cache_root,
+            custom_cache=custom_cache,
         )
-
-    question_parts: list[str] = []
-    if args.question:
-        question_parts.append(args.question.strip())
-    if args.context_file:
-        question_parts.append(Path(args.context_file).read_text(encoding="utf-8").strip())
-    question_text = "\n\n".join(p for p in question_parts if p)
-
-    custom_cache = bool(
-        getattr(args, "sub_cache_dir", None)
-        or getattr(args, "top_cache_dir", None)
-        or os.environ.get("CODEX_DELEGATE_CACHE_DIR", "").strip()
-    )
-    brief_path = rt_dir / "handoff_brief.md"
-    brief_content = render_handoff_brief(
-        ledger=ledger,
-        question=question_text,
-        evidence_items=clean_items(args.evidence),
-        scope_items=clean_items(args.scope),
-        cache_root=cache_root,
-        custom_cache=custom_cache,
-    )
-    atomic_write_text(brief_path, brief_content)
-    if args.brief_out:
-        atomic_write_text(Path(args.brief_out).expanduser().resolve(), brief_content)
-
-    ledger["handoff_brief_path"] = str(brief_path)
-    save_ledger(rt_dir, ledger)
+        if args.brief_out:
+            atomic_write_text(Path(args.brief_out).expanduser().resolve(), brief_content)
+        atomic_write_text(brief_path, brief_content)
+        ledger["handoff_brief_path"] = str(brief_path)
+        save_ledger(rt_dir, ledger)
 
     title = (args.title or f"Roundtable: {ledger['topic']}").strip()
     handoff_prompt = render_handoff_prompt(
@@ -800,6 +919,19 @@ def cmd_spawn(args: argparse.Namespace, cache_root: Path) -> int:
     return 0
 
 
+def _format_adversarial_review_cmd(ledger: dict[str, Any], brief_path: Path) -> str:
+    q_codex = shlex.quote(str(CODEX_RUN_PATH))
+    q_brief = shlex.quote(str(brief_path))
+    review_base = ledger.get("review_base")
+    review_files = [f for f in (ledger.get("review_files") or []) if isinstance(f, str) and f.strip()]
+    files_part = "".join(f" --files {shlex.quote(f)}" for f in review_files)
+    if isinstance(review_base, str) and review_base.strip():
+        return f"python3 {q_codex} adversarial-review --fresh --spec {q_brief} --base {shlex.quote(review_base)}{files_part}"
+    if review_files:
+        return f"python3 {q_codex} adversarial-review --fresh --spec {q_brief} --uncommitted{files_part}"
+    return f"python3 {q_codex} adversarial-review --fresh --spec {q_brief} --base <base-branch>"
+
+
 def render_resolution_brief(
     *,
     ledger: dict[str, Any],
@@ -807,16 +939,15 @@ def render_resolution_brief(
     summary: str | None,
 ) -> str:
     parent_id = ledger.get("parent_conversation_id")
+    standalone = bool(ledger.get("standalone"))
     decisions = ledger.get("locked_decisions") or []
     rejected = list(ledger.get("rejected_alternatives") or [])
     if not rejected and ledger.get("falsifiable_claims"):
         rejected = [f"Evaluated claim: {c}" for c in ledger["falsifiable_claims"]]
     scope = ledger.get("affected_scope") or []
-    q_codex = shlex.quote(str(CODEX_RUN_PATH))
-    q_brief = shlex.quote(str(brief_path))
+    review_cmd = _format_adversarial_review_cmd(ledger, brief_path)
     mandatory_review = (
-        f"Mandatory post-implementation check in a brand-new `--fresh` Codex Thread: "
-        f"`python3 {q_codex} adversarial-review --fresh --spec {q_brief} --base <base-branch>`"
+        f"Mandatory post-implementation check in a brand-new `--fresh` Codex Thread: `{review_cmd}`"
     )
     verify_items = append_unique(ledger.get("verification_criteria") or [], [mandatory_review])
 
@@ -829,12 +960,13 @@ def render_resolution_brief(
         f"- **Parent Conversation ID**: `{parent_id or 'none'}`",
         f"- **Co-Design Codex Thread ID**: `{ledger.get('codex_thread_id') or 'none'}` _(do not reuse for post-implementation review)_",
     ]
-    if parent_id:
+    if parent_id and not standalone:
         lines.append(f"- **Return Link**: [Return to Parent Conversation](conversation://{parent_id})")
     lines.append("")
 
-    if summary and summary.strip():
-        lines.extend(["## Summary", summary.strip(), ""])
+    effective_summary = summary if (summary is not None and summary.strip()) else ledger.get("resolution_summary")
+    if isinstance(effective_summary, str) and effective_summary.strip():
+        lines.extend(["## Summary", effective_summary.strip(), ""])
 
     lines.extend(
         [
@@ -868,6 +1000,27 @@ def render_resolution_brief(
     return "\n".join(lines)
 
 
+def cmd_reopen(args: argparse.Namespace, cache_root: Path) -> int:
+    target_id = args.roundtable_id or args.roundtable_id_pos
+    rt_dir = resolve_existing_roundtable_dir(cache_root, target_id)
+    with ledger_lock(rt_dir):
+        ledger = load_ledger(rt_dir)
+        sync_conversation_id(ledger, args.conversation_id)
+        ledger["status"] = "active"
+        if args.reason and args.reason.strip():
+            ledger["reopen_reason"] = args.reason.strip()
+        ledger["reopened_at"] = utc_now_iso()
+        json_path, md_path = save_ledger(rt_dir, ledger)
+    if args.json:
+        print(json.dumps(ledger, indent=2, ensure_ascii=False))
+        return 0
+    print("status: active")
+    print(f"roundtable_id: {ledger['roundtable_id']}")
+    print(f"ledger_json: {json_path}")
+    print(f"ledger_md: {md_path}")
+    return 0
+
+
 def cmd_resolve(args: argparse.Namespace, cache_root: Path) -> int:
     target_id = args.roundtable_id or args.roundtable_id_pos
     rt_dir = resolve_existing_roundtable_dir(cache_root, target_id)
@@ -879,19 +1032,55 @@ def _cmd_resolve_locked(args: argparse.Namespace, rt_dir: Path) -> int:
     ledger = load_ledger(rt_dir)
 
     if args.parent_conversation_id is not None:
-        ledger["parent_conversation_id"] = args.parent_conversation_id.strip() or None
-    if args.decisions:
+        new_parent = args.parent_conversation_id.strip() or None
+        if new_parent is None and ledger.get("parent_conversation_id") and not ledger.get("origin_parent_conversation_id"):
+            ledger["origin_parent_conversation_id"] = ledger["parent_conversation_id"]
+        ledger["parent_conversation_id"] = new_parent
+    sync_conversation_id(ledger, args.conversation_id)
+
+    if args.standalone:
+        ledger["standalone"] = True
+
+    if args.replace_decisions:
+        ledger["locked_decisions"] = clean_items(args.decisions)
+    elif args.decisions:
         ledger["locked_decisions"] = append_unique(ledger.get("locked_decisions") or [], args.decisions)
-    if args.rejected:
+
+    if args.replace_rejected:
+        ledger["rejected_alternatives"] = clean_items(args.rejected)
+    elif args.rejected:
         ledger["rejected_alternatives"] = append_unique(
             ledger.get("rejected_alternatives") or [], args.rejected
         )
-    if args.scope:
+
+    if args.replace_scope:
+        ledger["affected_scope"] = clean_items(args.scope)
+    elif args.scope:
         ledger["affected_scope"] = append_unique(ledger.get("affected_scope") or [], args.scope)
-    if args.verify:
+
+    if args.replace_verify:
+        ledger["verification_criteria"] = clean_items(args.verify)
+    elif args.verify:
         ledger["verification_criteria"] = append_unique(
             ledger.get("verification_criteria") or [], args.verify
         )
+
+    if args.summary is not None:
+        ledger["resolution_summary"] = args.summary.strip() or None
+    if args.base is not None:
+        ledger["review_base"] = args.base.strip() or None
+    if args.files:
+        ledger["review_files"] = clean_items(args.files)
+
+    if not args.keep_open_tradeoffs and ledger.get("normative_tradeoffs"):
+        ledger["resolved_tradeoffs"] = append_unique(
+            ledger.get("resolved_tradeoffs") or [], ledger["normative_tradeoffs"]
+        )
+        ledger["normative_tradeoffs"] = []
+
+    ledger["pending_topic_shift"] = None
+    ledger["rotate_recommended"] = False
+    ledger["rotate_reasons"] = []
 
     brief_path = rt_dir / "resolution_brief.md"
     ledger["status"] = "resolved"
@@ -901,36 +1090,41 @@ def _cmd_resolve_locked(args: argparse.Namespace, rt_dir: Path) -> int:
     brief_md = render_resolution_brief(
         ledger=ledger,
         brief_path=brief_path,
-        summary=args.summary,
+        summary=ledger.get("resolution_summary"),
     )
-    atomic_write_text(brief_path, brief_md)
     if args.out:
-        atomic_write_text(Path(args.out).expanduser().resolve(), brief_md)
+        out_path = Path(args.out).expanduser().resolve()
+        if out_path.is_dir():
+            raise ValueError(f"--out must be a file path, not a directory: {args.out}")
+        atomic_write_text(out_path, brief_md)
+    atomic_write_text(brief_path, brief_md)
 
     save_ledger(rt_dir, ledger)
 
     parent_id = ledger.get("parent_conversation_id")
+    standalone = bool(ledger.get("standalone"))
     return_link = (
         f"[Return to Parent Conversation](conversation://{parent_id})"
-        if parent_id
+        if (parent_id and not standalone)
         else None
     )
-    q_codex = shlex.quote(str(CODEX_RUN_PATH))
-    q_brief = shlex.quote(str(brief_path))
+    review_cmd = _format_adversarial_review_cmd(ledger, brief_path)
     exec_cmd = (
         f"Execute the settled Resolution Brief at {brief_path} "
-        f"and verify the diff in a --fresh Codex Thread via `python3 {q_codex} adversarial-review --fresh --spec {q_brief} --base <base-branch>`."
+        f"and verify the diff in a --fresh Codex Thread via `{review_cmd}`."
     )
 
     if args.json:
         payload: dict[str, Any] = {
             "status": "resolved",
             "roundtable_id": ledger["roundtable_id"],
+            "conversation_id": ledger.get("conversation_id"),
             "resolution_brief": str(brief_path),
             "execution_command": exec_cmd,
         }
         if parent_id:
             payload["parent_conversation_id"] = parent_id
+        if return_link:
             payload["return_link"] = return_link
         print(json.dumps(payload, indent=2, ensure_ascii=False))
         return 0
@@ -972,47 +1166,53 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(dest="subcommand", required=True)
 
     p_init = subparsers.add_parser("init", parents=[common], help="Initialize a new Roundtable Ledger")
-    p_init.add_argument("--roundtable-id", "--id", dest="roundtable_id", default=None)
-    p_init.add_argument("--topic", "-t", default="General Roundtable")
-    p_init.add_argument("--conversation-id", default=None)
-    p_init.add_argument("--parent-conversation-id", default=None)
-    p_init.add_argument("--codex-thread-id", default=None)
-    p_init.add_argument("--token-threshold", type=int, default=DEFAULT_TOKEN_THRESHOLD)
-    p_init.add_argument("--force", action="store_true", default=False)
+    p_init.add_argument("--roundtable-id", "--id", dest="roundtable_id", default=None, help="Explicit roundtable ID (auto-generated if omitted)")
+    p_init.add_argument("--topic", "-t", default="General Roundtable", help="Roundtable discussion topic")
+    p_init.add_argument("--conversation-id", default=None, help="Host Conversation ID (defaults to $ANTIGRAVITY_CONVERSATION_ID)")
+    p_init.add_argument("--parent-conversation-id", default=None, help="Parent Conversation ID for lineage/return link")
+    p_init.add_argument("--codex-thread-id", default=None, help="Initial Codex Thread ID if already started")
+    p_init.add_argument("--token-threshold", type=int, default=DEFAULT_TOKEN_THRESHOLD, help="Cumulative net input-token rotation threshold (> 0)")
+    p_init.add_argument("--force", action="store_true", default=False, help="Overwrite an existing ledger with the same ID")
     p_init.set_defaults(handler=cmd_init)
 
     p_show = subparsers.add_parser("show", parents=[common], help="Show compact Roundtable Ledger state")
-    p_show.add_argument("roundtable_id_pos", nargs="?", default=None)
-    p_show.add_argument("--roundtable-id", "--id", dest="roundtable_id", default=None)
-    p_show.add_argument("--conversation-id", default=None)
+    p_show.add_argument("roundtable_id_pos", nargs="?", default=None, help="Optional positional roundtable ID")
+    p_show.add_argument("--roundtable-id", "--id", dest="roundtable_id", default=None, help="Target roundtable ID (falls back to $ANTIGRAVITY_CONVERSATION_ID)")
+    p_show.add_argument("--conversation-id", default=None, help="Bind or look up ledger by host Conversation ID")
     p_show.set_defaults(handler=cmd_show)
 
     p_update = subparsers.add_parser("update", parents=[common], help="Update Roundtable Ledger buckets and metadata")
-    p_update.add_argument("roundtable_id_pos", nargs="?", default=None)
-    p_update.add_argument("--roundtable-id", "--id", dest="roundtable_id", default=None)
-    p_update.add_argument("--topic", default=None)
-    p_update.add_argument("--new-topic", nargs="?", const=True, default=None)
-    p_update.add_argument("--conversation-id", default=None)
-    p_update.add_argument("--parent-conversation-id", default=None)
-    p_update.add_argument("--codex-thread-id", default=None)
-    p_update.add_argument("--rotated", "--reset-tokens", dest="rotated", action="store_true", default=False)
-    p_update.add_argument("--increment-round", action="store_true", default=False)
-    p_update.add_argument("--round", type=int, default=None)
-    p_update.add_argument("--add-input-tokens", type=int, default=None)
-    p_update.add_argument("--input-tokens", type=int, default=None)
-    p_update.add_argument("--token-threshold", type=int, default=None)
-    p_update.add_argument("--add-fact", "--verified-fact", "--add-verified-fact", dest="add_facts", action="append", default=None)
-    p_update.add_argument("--set-facts", nargs="*", default=None)
-    p_update.add_argument("--clear-facts", action="store_true", default=False)
-    p_update.add_argument("--add-claim", "--falsifiable-claim", "--add-falsifiable-claim", dest="add_claims", action="append", default=None)
-    p_update.add_argument("--set-claims", nargs="*", default=None)
-    p_update.add_argument("--clear-claims", action="store_true", default=False)
-    p_update.add_argument("--add-tradeoff", "--normative-tradeoff", "--add-normative-tradeoff", dest="add_tradeoffs", action="append", default=None)
-    p_update.add_argument("--set-tradeoffs", nargs="*", default=None)
-    p_update.add_argument("--clear-tradeoffs", action="store_true", default=False)
-    p_update.add_argument("--add-decision", "--locked-decision", "--add-locked-decision", dest="add_decisions", action="append", default=None)
-    p_update.add_argument("--set-decisions", nargs="*", default=None)
-    p_update.add_argument("--clear-decisions", action="store_true", default=False)
+    p_update.add_argument("roundtable_id_pos", nargs="?", default=None, help="Optional positional roundtable ID")
+    p_update.add_argument("--roundtable-id", "--id", dest="roundtable_id", default=None, help="Target roundtable ID")
+    p_update.add_argument("--topic", default=None, help="Update roundtable topic")
+    p_update.add_argument("--new-topic", nargs="?", const=True, default=None, help="Mark a major topic shift (triggers rotation unless --rotated is set)")
+    p_update.add_argument("--conversation-id", default=None, help="Explicitly rebind host Conversation ID (archives old ID as alias)")
+    p_update.add_argument("--parent-conversation-id", default=None, help="Update parent Conversation ID")
+    p_update.add_argument("--codex-thread-id", default=None, help="Record active Codex Thread ID (archives previous ID)")
+    p_update.add_argument("--rotated", "--reset-tokens", dest="rotated", action="store_true", default=False, help="Reset per-thread token/context watermarks after rotating to a --fresh thread")
+    p_update.add_argument("--reopen", action="store_true", default=False, help="Reopen a resolved ledger back to active before applying updates")
+    p_update.add_argument("--increment-round", action="store_true", default=False, help="Increment round_count by 1")
+    p_update.add_argument("--round", type=int, default=None, help="Set explicit round_count (>= 0)")
+    p_update.add_argument("--add-input-tokens", type=int, default=None, help="Add input tokens to cumulative watermark (mutually exclusive with --input-tokens)")
+    p_update.add_argument("--input-tokens", type=int, default=None, help="Set explicit cumulative input tokens (mutually exclusive with --add-input-tokens)")
+    p_update.add_argument("--add-net-input-tokens", type=int, default=None, help="Add net-new uncached input tokens (from codex_run.py net_in) to cumulative watermark")
+    p_update.add_argument("--add-billed-input-tokens", type=int, default=None, help="Add total billed input tokens to lifetime billing counter (does not inflate rotation)")
+    p_update.add_argument("--context-tokens", type=int, default=None, help="Latest thread context occupancy tokens (from codex_run.py ctx)")
+    p_update.add_argument("--context-window", type=int, default=None, help="Model context window size in tokens (> 0)")
+    p_update.add_argument("--context-utilization-threshold", type=float, default=None, help="Context occupancy ratio in (0, 1] that triggers rotation (default: 0.70)")
+    p_update.add_argument("--token-threshold", type=int, default=None, help="Override fallback cumulative token rotation threshold (> 0)")
+    p_update.add_argument("--add-fact", "--verified-fact", "--add-verified-fact", dest="add_facts", action="append", default=None, help="Append a Verified Fact (repeatable)")
+    p_update.add_argument("--set-facts", nargs="*", default=None, help="Replace all Verified Facts")
+    p_update.add_argument("--clear-facts", action="store_true", default=False, help="Clear all Verified Facts")
+    p_update.add_argument("--add-claim", "--falsifiable-claim", "--add-falsifiable-claim", dest="add_claims", action="append", default=None, help="Append a Falsifiable Technical Claim (repeatable)")
+    p_update.add_argument("--set-claims", nargs="*", default=None, help="Replace all Falsifiable Technical Claims")
+    p_update.add_argument("--clear-claims", action="store_true", default=False, help="Clear all Falsifiable Technical Claims")
+    p_update.add_argument("--add-tradeoff", "--normative-tradeoff", "--add-normative-tradeoff", dest="add_tradeoffs", action="append", default=None, help="Append an Open Normative Trade-off (repeatable)")
+    p_update.add_argument("--set-tradeoffs", nargs="*", default=None, help="Replace all Open Normative Trade-offs")
+    p_update.add_argument("--clear-tradeoffs", action="store_true", default=False, help="Clear all Open Normative Trade-offs")
+    p_update.add_argument("--add-decision", "--locked-decision", "--add-locked-decision", dest="add_decisions", action="append", default=None, help="Append a Locked Decision (repeatable)")
+    p_update.add_argument("--set-decisions", nargs="*", default=None, help="Replace all Locked Decisions")
+    p_update.add_argument("--clear-decisions", action="store_true", default=False, help="Clear all Locked Decisions")
     p_update.set_defaults(handler=cmd_update)
 
     p_rotate = subparsers.add_parser(
@@ -1020,10 +1220,10 @@ def build_parser() -> argparse.ArgumentParser:
         parents=[common],
         help="Check whether --fresh Codex Thread rotation is recommended and emit compact seed summary",
     )
-    p_rotate.add_argument("roundtable_id_pos", nargs="?", default=None)
-    p_rotate.add_argument("--roundtable-id", "--id", dest="roundtable_id", default=None)
-    p_rotate.add_argument("--new-topic", nargs="?", const=True, default=None)
-    p_rotate.add_argument("--token-threshold", type=int, default=None)
+    p_rotate.add_argument("roundtable_id_pos", nargs="?", default=None, help="Optional positional roundtable ID")
+    p_rotate.add_argument("--roundtable-id", "--id", dest="roundtable_id", default=None, help="Target roundtable ID")
+    p_rotate.add_argument("--new-topic", nargs="?", const=True, default=None, help="Check rotation for an upcoming topic shift")
+    p_rotate.add_argument("--token-threshold", type=int, default=None, help="Override fallback cumulative token threshold (> 0)")
     p_rotate.set_defaults(handler=cmd_rotate_check)
 
     p_spawn = subparsers.add_parser(
@@ -1031,36 +1231,56 @@ def build_parser() -> argparse.ArgumentParser:
         parents=[common],
         help="Write Handoff Brief and spawn a dedicated Roundtable Conversation via ConversationService",
     )
-    p_spawn.add_argument("roundtable_id_pos", nargs="?", default=None)
-    p_spawn.add_argument("--roundtable-id", "--id", dest="roundtable_id", default=None)
-    p_spawn.add_argument("--topic", "-t", default=None)
-    p_spawn.add_argument("--title", default=None)
-    p_spawn.add_argument("--question", "--context", dest="question", default=None)
-    p_spawn.add_argument("--context-file", default=None)
-    p_spawn.add_argument("--evidence", "--path", dest="evidence", action="append", default=None)
-    p_spawn.add_argument("--scope", action="append", default=None)
-    p_spawn.add_argument("--parent-conversation-id", default=None)
-    p_spawn.add_argument("--project-id", default=None)
-    p_spawn.add_argument("--model", default="pro")
-    p_spawn.add_argument("--tag", dest="tags", action="append", default=None)
-    p_spawn.add_argument("--brief-out", default=None)
-    p_spawn.add_argument("--timeout", type=float, default=10.0)
+    p_spawn.add_argument("roundtable_id_pos", nargs="?", default=None, help="Optional positional roundtable ID")
+    p_spawn.add_argument("--roundtable-id", "--id", dest="roundtable_id", default=None, help="Existing or explicit roundtable ID")
+    p_spawn.add_argument("--topic", "-t", default=None, help="Roundtable topic")
+    p_spawn.add_argument("--title", default=None, help="Dedicated Conversation title")
+    p_spawn.add_argument("--question", "--context", dest="question", default=None, help="Core question/context for the Handoff Brief")
+    p_spawn.add_argument("--context-file", default=None, help="Path to file with additional context")
+    p_spawn.add_argument("--evidence", "--path", dest="evidence", action="append", default=None, help="Primary evidence pointer file:line (repeatable)")
+    p_spawn.add_argument("--scope", action="append", default=None, help="Scope guardrail item (repeatable)")
+    p_spawn.add_argument("--parent-conversation-id", default=None, help="Parent Conversation ID (defaults to $ANTIGRAVITY_CONVERSATION_ID)")
+    p_spawn.add_argument("--project-id", default=None, help="Optional project ID override for CreateConversation")
+    p_spawn.add_argument("--model", default="pro", help="Model name for spawned Conversation (default: pro)")
+    p_spawn.add_argument("--tag", dest="tags", action="append", default=None, help="Conversation tag (repeatable)")
+    p_spawn.add_argument("--brief-out", default=None, help="Optional extra path to write handoff_brief.md")
+    p_spawn.add_argument("--timeout", type=float, default=10.0, help="RPC timeout in seconds (default: 10.0)")
     p_spawn.set_defaults(handler=cmd_spawn)
+
+    p_reopen = subparsers.add_parser(
+        "reopen",
+        parents=[common],
+        help="Reopen a resolved Roundtable Ledger back to active for revisions before re-resolving",
+    )
+    p_reopen.add_argument("roundtable_id_pos", nargs="?", default=None, help="Optional positional roundtable ID")
+    p_reopen.add_argument("--roundtable-id", "--id", dest="roundtable_id", default=None, help="Target roundtable ID")
+    p_reopen.add_argument("--conversation-id", default=None, help="Optional host Conversation ID to bind")
+    p_reopen.add_argument("--reason", default=None, help="Optional reason for reopening the roundtable")
+    p_reopen.set_defaults(handler=cmd_reopen)
 
     p_resolve = subparsers.add_parser(
         "resolve",
         parents=[common],
         help="Generate Resolution Brief and emit parent Conversation return link + execution command",
     )
-    p_resolve.add_argument("roundtable_id_pos", nargs="?", default=None)
-    p_resolve.add_argument("--roundtable-id", "--id", dest="roundtable_id", default=None)
-    p_resolve.add_argument("--decision", "--final-decision", dest="decisions", action="append", default=None)
-    p_resolve.add_argument("--rejected", "--rejected-alternative", dest="rejected", action="append", default=None)
-    p_resolve.add_argument("--scope", "--affected-scope", dest="scope", action="append", default=None)
-    p_resolve.add_argument("--verify", "--verification", "--verification-criterion", dest="verify", action="append", default=None)
-    p_resolve.add_argument("--summary", default=None)
-    p_resolve.add_argument("--parent-conversation-id", default=None)
-    p_resolve.add_argument("--out", default=None)
+    p_resolve.add_argument("roundtable_id_pos", nargs="?", default=None, help="Optional positional roundtable ID")
+    p_resolve.add_argument("--roundtable-id", "--id", dest="roundtable_id", default=None, help="Target roundtable ID")
+    p_resolve.add_argument("--conversation-id", default=None, help="Explicit host Conversation ID (auto-syncs $ANTIGRAVITY_CONVERSATION_ID)")
+    p_resolve.add_argument("--decision", "--final-decision", dest="decisions", action="append", default=None, help="Final locked decision item (repeatable)")
+    p_resolve.add_argument("--replace-decisions", action="store_true", default=False, help="Replace existing locked decisions instead of appending (for amending)")
+    p_resolve.add_argument("--rejected", "--rejected-alternative", dest="rejected", action="append", default=None, help="Rejected alternative with evidence (repeatable)")
+    p_resolve.add_argument("--replace-rejected", action="store_true", default=False, help="Replace existing rejected alternatives instead of appending")
+    p_resolve.add_argument("--scope", "--affected-scope", dest="scope", action="append", default=None, help="Affected file/module scope item (repeatable)")
+    p_resolve.add_argument("--replace-scope", action="store_true", default=False, help="Replace existing affected scope instead of appending")
+    p_resolve.add_argument("--verify", "--verification", "--verification-criterion", dest="verify", action="append", default=None, help="Verification criterion item (repeatable)")
+    p_resolve.add_argument("--replace-verify", action="store_true", default=False, help="Replace existing verification criteria instead of appending")
+    p_resolve.add_argument("--summary", default=None, help="Concise executive summary persisted to ledger and Resolution Brief")
+    p_resolve.add_argument("--base", default=None, help="Explicit Git base branch/ref for the post-implementation adversarial-review command")
+    p_resolve.add_argument("--files", "--file", dest="files", action="append", default=None, help="Target file path(s) to forward to adversarial-review --files (repeatable)")
+    p_resolve.add_argument("--standalone", "--no-return-link", dest="standalone", action="store_true", default=False, help="Suppress parent return link (e.g. promoted /btw) without erasing parent_conversation_id")
+    p_resolve.add_argument("--keep-open-tradeoffs", action="store_true", default=False, help="Keep open normative_tradeoffs instead of archiving them to resolved_tradeoffs")
+    p_resolve.add_argument("--parent-conversation-id", default=None, help="Override parent Conversation ID (old value archived if cleared)")
+    p_resolve.add_argument("--out", default=None, help="Optional extra path to copy resolution_brief.md")
     p_resolve.set_defaults(handler=cmd_resolve)
 
     return parser

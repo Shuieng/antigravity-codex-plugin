@@ -136,12 +136,12 @@ Running Codex synchronously through external MCP tools hits a hard **3-minute ti
 | Subcommand | Default Sandbox | Purpose |
 | :--- | :--- | :--- |
 | `status` | Read-only probe | Inspect launcher resolution, live proxy TCP reachability (`proxy_url`, `proxy_reachable`), `codex --version`, config defaults, and cache root. |
-| `start` | `read-only` | Start a new `Codex Thread` via `--prompt-file` or `stdin` (`-`); supports `--fresh`, `--write` (isolated worktree), and `--in-place`. |
+| `start` | `read-only` | Start a new `Codex Thread` via `--prompt-file` or `stdin` (`-`); supports `--fresh` (disables Codex persistent memories by default unless `--with-memories` is set), `--write` (isolated worktree), and `--in-place`. |
 | `reply` | `read-only` | Resume an existing `Codex Thread` (`<thread_id>` or `--last`), automatically inspecting active thread worktrees with enforced sandboxing. |
 | `fork` | `read-only` | Branch an existing `Codex Thread` (`<thread_id>`) into an independent `Codex Thread` (`--write` creates a fresh worktree by default). |
 | `review` | `read-only` | Grounded bug and regression review (`--uncommitted`, `--base <branch>`, `--commit <sha>`, or custom focus via `stdin`/`--prompt-file`). |
-| `adversarial-review` | `read-only` (`--fresh`) | Skeptical architecture, rollback, and edge-case audit with `file:line` citations and optional `--spec <path>` verification. |
-| `cancel` | Process-group signal | Terminate an active background `<run_id>` across its entire child process group (`SIGTERM` → `SIGKILL`) and mark `meta.json` cancelled. |
+| `adversarial-review` | `read-only` (`--fresh`) | Skeptical architecture, rollback, and edge-case audit with `file:line` citations, memory isolation, optional `--spec <path>`, and `--files <path>` (untracked-file aware). |
+| `cancel` | Process-group signal | Terminate an active background `<run_id>` across its entire child process group (`SIGTERM` → `SIGKILL`) and mark `meta.json` cancelled without overwriting finished runs. |
 | `cleanup` | Worktree maintenance | Remove delegated temporary Git worktrees cleanly by `<run_id>` or `--all` without touching your primary checkout. |
 
 ```bash
@@ -176,18 +176,19 @@ python3 "$RUNNER" cleanup --all
 </details>
 
 <details>
-<summary><b>2. Roundtable Controller (<code>skills/codex-roundtable/scripts/roundtable_ctl.py</code>) — 6 subcommands &amp; examples</b></summary>
+<summary><b>2. Roundtable Controller (<code>skills/codex-roundtable/scripts/roundtable_ctl.py</code>) — 7 subcommands &amp; examples</b></summary>
 
 <br>
 
 | Subcommand | Purpose |
 | :--- | :--- |
 | `init` | Initialize a new Three-Bucket `Roundtable Ledger` (`ledger.json` + `ledger.md`) for in-place deliberation. |
-| `show` | Recover compact `Roundtable Ledger` state in one call (ideal after `/compact` context compaction). |
-| `update` | Record `Codex Thread` IDs, token watermarks, and updates to `Verified Facts`, `Falsifiable Technical Claims`, and `Normative Trade-offs & Locked Decisions`. |
-| `rotate-check` | Evaluate whether a major topic shift or ≥ 1,000,000 input tokens warrants rotating to a `--fresh` `Codex Thread` with a compact seed summary. |
+| `show` | Recover compact `Roundtable Ledger` state in one call (supports conversation-ID aliases across `/btw` promotions and `/compact`). |
+| `update` | Record `Codex Thread` IDs, real context occupancy (`--context-tokens`/`--context-window`) or net input tokens (`--add-net-input-tokens`), and Three-Bucket updates. |
+| `rotate-check` | Evaluate whether a major topic shift, ≥ 70% context utilization, or ≥ 1,000,000 net input tokens warrants rotating to a `--fresh` `Codex Thread`. |
 | `spawn` | Emit `handoff_brief.md` and create a dedicated roundtable `Conversation` via `ConversationService` (falling back to a copy-paste prompt if offline). |
-| `resolve` | Lock final decisions into `resolution_brief.md`, emit a clickable `conversation://<parent-id>` return link, and print the `--fresh` review command. |
+| `reopen` | Reopen a resolved `Roundtable Ledger` back to `active` when decisions or scope are amended before implementation. |
+| `resolve` | Archive open trade-offs, lock final decisions into `resolution_brief.md` (`--standalone` suppresses return links while preserving lineage; `--replace-decisions` amends), and print the `--fresh` review command (with optional `--base` / `--files`). |
 
 ```bash
 RT_CTL="$HOME/.gemini/config/plugins/antigravity-codex-plugin/skills/codex-roundtable/scripts/roundtable_ctl.py"
@@ -221,6 +222,7 @@ python3 "$RT_CTL" resolve --roundtable-id <id> --decision "Default --write to is
 - **Isolated `--write` Worktrees**: Write runs execute inside a temporary Git worktree recorded in `meta.json`; non-Git directories fail fast unless `--in-place` is passed explicitly.
 - **Stdin / File Prompt Transport**: Prompts travel exclusively over `stdin` or `--prompt-file`, eliminating shell-escaping corruption on code blocks, quotes, backticks, and formulas.
 - **Process-Group Cleanup**: Runs execute in dedicated process groups (`start_new_session=True`), so `cancel` or `SIGINT`/`SIGTERM` reaps the entire subprocess tree cleanly.
+- **Observability & Codex Desktop Visibility**: Live `thread_id`, `progress` counters, and non-fatal `warnings` stream into `meta.json` alongside `events.jsonl`. Because Codex Desktop filters out headless `codex exec` runs (`source='exec'`), inspect or attach in a server terminal with `codex resume --include-non-interactive` or `codex resume <thread_id>`.
 
 </details>
 
@@ -230,5 +232,5 @@ python3 "$RT_CTL" resolve --roundtable-id <id> --decision "Default --write to is
 
 - **Domain Glossary**: [GLOSSARY.md](GLOSSARY.md) — canonical definitions for `Conversation`, `Codex Thread`, `Neutral Brief`, `Backstage Cross-Check`, `Roundtable Ledger`, and `Resolution Brief`.
 - **Architecture Decision Records**: [docs/adr/](docs/adr/) — [ADR 0001](docs/adr/0001-cli-companion-over-sync-mcp.md) (CLI companion over sync MCP) & [ADR 0002](docs/adr/0002-evidence-gated-roundtable-and-fresh-review.md) (evidence-gated cross-check & `--fresh` review).
-- **Automated Test Suite**: run `python3 -m pytest -v` (45 tests covering manifest invariants, async runner, roundtable controller, and isolated `$HOME` installer/rollback flows).
+- **Automated Test Suite**: run `python3 -m pytest -v` (48 tests covering manifest invariants, async runner, roundtable controller, and isolated `$HOME` installer/rollback flows).
 - **License**: [MIT](LICENSE) © 2026 Shuieng

@@ -214,9 +214,16 @@ def _parse_shell_env_file(env_file: Path) -> Dict[str, str]:
         if not key:
             continue
         if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+            quote = val[0]
             val = val[1:-1].strip()
         else:
+            quote = ""
             val = val.split("#", 1)[0].strip()
+        if val and quote != "'":
+            def _expand_var(m: re.Match[str]) -> str:
+                ref = m.group(1) or m.group(2)
+                return parsed.get(ref, m.group(0))
+            val = re.sub(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)", _expand_var, val)
         if val:
             parsed[key] = val
     return parsed
@@ -418,7 +425,7 @@ def resolve_cache_dir(cli_cache_dir: Optional[str], home: Path) -> Path:
 
 
 def write_json_atomic(path: Path, data: Dict[str, Any]) -> None:
-    tmp = path.parent / f".{path.name}.tmp.{os.getpid()}"
+    tmp = path.parent / f".{path.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}"
     tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     os.replace(tmp, path)
 
@@ -529,10 +536,8 @@ def prune_run_cache(runs_dir: Path, *, preserve_run_id: str) -> None:
             try:
                 mdata = json.loads(meta_file.read_text(encoding="utf-8"))
                 if isinstance(mdata, dict):
-                    if mdata.get("status") == "running":
-                        rec_pid = mdata.get("pid")
-                        if rec_pid is None or (isinstance(rec_pid, int) and is_pid_alive(rec_pid)):
-                            is_protected = True
+                    if is_meta_run_active(mdata):
+                        is_protected = True
                     wt = mdata.get("worktree_path")
                     if isinstance(wt, str) and wt and os.path.exists(wt):
                         is_protected = True
@@ -585,6 +590,7 @@ def parse_events_jsonl(raw_jsonl: str) -> Dict[str, Any]:
     usage_totals: Dict[str, int] = {}
     has_usage = False
     errors: List[str] = []
+    warnings: List[str] = []
     plain_lines: List[str] = []
 
     for raw_line in raw_jsonl.splitlines():
@@ -612,10 +618,24 @@ def parse_events_jsonl(raw_jsonl: str) -> Dict[str, Any]:
                     msg = extract_text_from_item(item)
                     if msg:
                         agent_messages.append(msg)
+                elif itype == "error":
+                    msg = item.get("message")
+                    if isinstance(msg, str) and msg.strip():
+                        warnings.append(msg.strip())
+                    else:
+                        fallback_msg = extract_text_from_item(item)
+                        if fallback_msg:
+                            warnings.append(fallback_msg)
         elif ev_type == "turn.completed":
             u = ev.get("usage")
             if isinstance(u, dict):
-                for key in ("input_tokens", "cached_input_tokens", "output_tokens"):
+                for key in (
+                    "input_tokens",
+                    "cached_input_tokens",
+                    "cache_write_input_tokens",
+                    "output_tokens",
+                    "reasoning_output_tokens",
+                ):
                     val = u.get(key)
                     if isinstance(val, int) and not isinstance(val, bool):
                         usage_totals[key] = usage_totals.get(key, 0) + val
@@ -629,12 +649,91 @@ def parse_events_jsonl(raw_jsonl: str) -> Dict[str, Any]:
             elif isinstance(err_obj, str):
                 errors.append(err_obj)
 
+    net_new_input: Optional[int] = None
+    if has_usage and "input_tokens" in usage_totals:
+        net_new_input = max(0, usage_totals["input_tokens"] - usage_totals.get("cached_input_tokens", 0))
+
     return {
         "thread_id": thread_id,
         "agent_messages": agent_messages,
         "token_usage": usage_totals if has_usage else None,
+        "net_new_input_tokens": net_new_input,
         "errors": errors,
+        "warnings": warnings,
         "plain_text": "\n".join(plain_lines).strip(),
+    }
+
+
+def read_rollout_context_usage(home: Path, thread_id: Optional[str]) -> Optional[Dict[str, Any]]:
+    if not thread_id or "/" in thread_id or "\\" in thread_id or ".." in thread_id:
+        return None
+    codex_home_raw = os.environ.get("CODEX_HOME", "").strip()
+    codex_home = expand_path(codex_home_raw, home) if codex_home_raw else (home / ".codex")
+    sessions_dir = codex_home / "sessions"
+    if not sessions_dir.is_dir():
+        return None
+
+    candidates: List[Tuple[float, Path]] = []
+    try:
+        for path in sessions_dir.rglob(f"*{thread_id}.jsonl"):
+            if path.is_file():
+                try:
+                    candidates.append((path.stat().st_mtime, path))
+                except OSError:
+                    continue
+    except OSError:
+        return None
+
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    rollout_path = candidates[0][1]
+
+    ctx_tokens: Optional[int] = None
+    ctx_window: Optional[int] = None
+    rollout_model: Optional[str] = None
+    try:
+        with rollout_path.open("r", encoding="utf-8", errors="replace") as rf:
+            for raw_line in rf:
+                if "token_count" not in raw_line and "turn_context" not in raw_line:
+                    continue
+                try:
+                    rec = json.loads(raw_line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(rec, dict):
+                    continue
+                rtype = rec.get("type")
+                payload = rec.get("payload")
+                if not isinstance(payload, dict):
+                    continue
+                if rtype == "turn_context":
+                    m = payload.get("model")
+                    if isinstance(m, str) and m.strip():
+                        rollout_model = m.strip()
+                elif rtype == "event_msg" and payload.get("type") == "token_count":
+                    info = payload.get("info")
+                    if not isinstance(info, dict):
+                        continue
+                    last_u = info.get("last_token_usage")
+                    if isinstance(last_u, dict):
+                        inp = last_u.get("input_tokens")
+                        if isinstance(inp, int) and not isinstance(inp, bool):
+                            ctx_tokens = inp
+                    win = info.get("model_context_window")
+                    if isinstance(win, int) and not isinstance(win, bool) and win > 0:
+                        ctx_window = win
+    except OSError:
+        return None
+
+    if ctx_tokens is None and rollout_model is None:
+        return None
+    utilization = round(ctx_tokens / ctx_window, 4) if (ctx_tokens is not None and ctx_window) else None
+    return {
+        "context_tokens": ctx_tokens,
+        "context_window": ctx_window,
+        "utilization": utilization,
+        "model": rollout_model,
     }
 
 
@@ -853,6 +952,16 @@ def resolve_review_request(
             spec_path_resolved = spec_candidate.resolve()
             spec_text = spec_path_resolved.read_text(encoding="utf-8")
 
+        target_files = [f.strip() for f in (getattr(args, "files", None) or []) if isinstance(f, str) and f.strip()]
+        untracked_targets: List[str] = []
+        if target_files:
+            for tf in target_files:
+                ls_res = run_git(["ls-files", "--error-unmatch", "--", tf], cwd=effective_cwd)
+                if ls_res.returncode != 0:
+                    tf_path = Path(tf) if Path(tf).is_absolute() else (Path(effective_cwd) / tf)
+                    if tf_path.exists():
+                        untracked_targets.append(tf)
+
         if uncommitted:
             diff_desc = (
                 "Inspect uncommitted staged, unstaged, and untracked working-tree changes "
@@ -868,20 +977,43 @@ def resolve_review_request(
         else:
             diff_desc = _infer_default_adversarial_diff_desc(effective_cwd)
 
+        if untracked_targets:
+            diff_desc += (
+                " Note: target file(s) "
+                + ", ".join(f"`{p}`" for p in untracked_targets)
+                + " are untracked in Git (`??`), so `git diff` produces zero lines for them; "
+                "read those files directly against the specification and disclose baseline diff unavailability."
+            )
+        elif not target_files and not commit_sha:
+            st_chk = run_git(["status", "--porcelain"], cwd=effective_cwd)
+            if st_chk.returncode == 0:
+                porcelain_lines = [ln for ln in st_chk.stdout.splitlines() if ln.strip()]
+                has_untracked = any(ln.startswith("?? ") for ln in porcelain_lines)
+                has_tracked_dirty = any(not ln.startswith("?? ") for ln in porcelain_lines)
+                if has_untracked and not has_tracked_dirty:
+                    diff_desc += (
+                        " Note: working-tree changes are untracked in Git (`??`), so `git diff` returns zero lines "
+                        "for them; inspect untracked files directly against the specification."
+                    )
+
+        target_lines = [
+            "<review_target>",
+            f"  <cwd>{xml_escape(effective_cwd)}</cwd>",
+            f"  <diff_scope>{xml_escape(diff_desc)}</diff_scope>",
+        ]
+        if target_files:
+            target_lines.append("  <target_files>" + xml_escape(", ".join(target_files)) + "</target_files>")
+        if optional_prompt:
+            target_lines.append(f"  <focus_instructions>{xml_escape(optional_prompt)}</focus_instructions>")
+        target_lines.append("</review_target>")
+
         xml_parts: List[str] = [
             "<task>\n"
             "Run an independent, fresh-eyes adversarial architecture, correctness, rollback-safety, and risk review "
             "in strictly read-only mode. Hunt for subtle failure modes, concurrency or signal races, state-recovery "
             "gaps, boundary-condition bugs, sandbox/security leaks, tautological tests, and specification drift.\n"
             "</task>",
-            "<review_target>\n"
-            f"  <cwd>{xml_escape(effective_cwd)}</cwd>\n"
-            f"  <diff_scope>{xml_escape(diff_desc)}</diff_scope>"
-            + (
-                f"\n  <focus_instructions>{xml_escape(optional_prompt)}</focus_instructions>\n</review_target>"
-                if optional_prompt
-                else "\n</review_target>"
-            ),
+            "\n".join(target_lines),
         ]
 
         if spec_path_resolved is not None and spec_text is not None:
@@ -920,6 +1052,8 @@ def resolve_review_request(
             "prompt_record": xml_prompt,
             "spec_path": str(spec_path_resolved) if spec_path_resolved is not None else None,
             "fresh_thread": True,
+            "target_files": target_files,
+            "untracked_targets": untracked_targets,
         }
 
     raise ValueError(f"Unsupported review subcommand: {sub}")
@@ -1204,6 +1338,8 @@ def resolve_latest_cached_thread_id(runs_dir: Path, *, requested_cwd: Optional[s
             continue
         if not isinstance(mdata, dict):
             continue
+        if is_meta_run_active(mdata):
+            continue
         tid = mdata.get("thread_id")
         if not isinstance(tid, str) or not tid.strip() or tid.strip() == "last":
             continue
@@ -1479,12 +1615,31 @@ def prepare_workspace_and_sandbox(
     }
 
 
-FORBIDDEN_CONFIG_KEYS = {"sandbox_mode", "sandbox_permissions", "approval_policy"}
+FORBIDDEN_CONFIG_KEYS = {
+    "sandbox_mode",
+    "sandbox_permissions",
+    "sandbox_workspace_write",
+    "writable_roots",
+    "network_access",
+    "approval_policy",
+    "profile",
+}
 
 
 def _is_forbidden_config_segment(seg: str) -> bool:
     norm = seg.strip().lower()
-    return norm in FORBIDDEN_CONFIG_KEYS or norm.startswith("dangerously_bypass")
+    return norm in FORBIDDEN_CONFIG_KEYS or norm.startswith(("dangerously_bypass", "sandbox_"))
+
+
+def should_disable_memories(args: argparse.Namespace) -> bool:
+    sub = args.subcommand
+    if bool(getattr(args, "with_memories", False)):
+        return False
+    if sub == "adversarial-review":
+        return True
+    if sub == "start" and bool(getattr(args, "fresh", False)):
+        return True
+    return False
 
 
 def _split_toml_key_and_value(raw: str) -> Tuple[List[str], str]:
@@ -1600,12 +1755,35 @@ def _extract_inline_table_keys(rhs: str) -> List[str]:
     return found
 
 
-def validate_config_override(item: str) -> None:
+@contextlib.contextmanager
+def hold_run_meta_lock(run_dir: Path):
+    if fcntl is None:
+        yield
+        return
+    run_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = run_dir / ".meta.lock"
+    with lock_path.open("a+", encoding="utf-8") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            try:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+
+
+def validate_config_override(item: str, *, memories_disabled: bool = False) -> None:
     segments, rhs = _split_toml_key_and_value(item)
-    for seg in [*segments, *_extract_inline_table_keys(rhs)]:
+    all_segs = [*segments, *_extract_inline_table_keys(rhs)]
+    for seg in all_segs:
         if _is_forbidden_config_segment(seg):
             raise ValueError(
                 f"Overriding `{seg}` via -c/--config is forbidden; sandboxing and approval policy are enforced by codex_run.py."
+            )
+        if memories_disabled and seg.strip().lower() in ("memories", "use_memories", "generate_memories"):
+            raise ValueError(
+                f"Overriding `{seg}` via -c/--config conflicts with --fresh memory isolation; pass --with-memories explicitly."
             )
 
 
@@ -1679,8 +1857,21 @@ def build_exec_command(
     if bool(getattr(args, "skip_git_repo_check", False)) or auto_skip_git:
         cmd.append("--skip-git-repo-check")
 
+    disable_mem = should_disable_memories(args)
+    if disable_mem:
+        cmd.extend(
+            [
+                "-c",
+                "features.memories=false",
+                "-c",
+                "memories.use_memories=false",
+                "-c",
+                "memories.generate_memories=false",
+            ]
+        )
+
     for item in getattr(args, "config_overrides", None) or []:
-        validate_config_override(item)
+        validate_config_override(item, memories_disabled=disable_mem)
         cmd.extend(["-c", item])
 
     if sub in ("reply", "fork"):
@@ -1970,6 +2161,9 @@ def _execute_codex_run_with_workspace(
 
     started_wall = time.monotonic()
     started_iso = utc_now_iso()
+    config_defaults = read_codex_config_defaults(home)
+    effective_model = getattr(args, "model", None) or config_defaults.get("model")
+    meta_lock = threading.Lock()
     meta: Dict[str, Any] = {
         "run_id": run_id,
         "subcommand": args.subcommand,
@@ -1978,10 +2172,13 @@ def _execute_codex_run_with_workspace(
         "parent_thread_id": target_thread,
         "fresh": bool(getattr(args, "fresh", False)),
         "fresh_thread": True if args.subcommand in ("start", "review", "adversarial-review") else False,
+        "memories_disabled": should_disable_memories(args),
         "spec_path": review_req["spec_path"] if review_req is not None else None,
+        "target_files": review_req.get("target_files", []) if review_req is not None else [],
+        "untracked_targets": review_req.get("untracked_targets", []) if review_req is not None else [],
         "sandbox_mode": sandbox_mode,
         "write_mode": ws["write_mode"],
-        "model": getattr(args, "model", None),
+        "model": effective_model,
         "reasoning_effort": getattr(args, "reasoning_effort", None),
         "cwd": effective_cwd,
         "source_repo_root": ws["source_repo_root"],
@@ -2003,7 +2200,16 @@ def _execute_codex_run_with_workspace(
         "finished_at": None,
         "duration_seconds": None,
         "token_usage": None,
+        "net_new_input_tokens": None,
+        "context_usage": None,
         "errors": [],
+        "warnings": [],
+        "progress": {
+            "completed_commands": 0,
+            "agent_messages": 0,
+            "last_event_at": None,
+            "last_message_preview": None,
+        },
         "output_bytes": 0,
         "truncated": False,
         "paths": paths_record,
@@ -2041,13 +2247,14 @@ def _execute_codex_run_with_workspace(
     try:
         if _cancelled.is_set():
             sig = int(proc_holder["signum"] or signal.SIGTERM)
-            meta["status"] = "cancelled"
-            meta["exit_code"] = 128 + sig
-            meta["finished_at"] = utc_now_iso()
-            meta["duration_seconds"] = round(time.monotonic() - started_wall, 3)
-            meta["errors"] = [f"Terminated by signal {sig}."]
-            last_msg_path.write_text("", encoding="utf-8")
-            write_json_atomic(meta_path, meta)
+            with meta_lock:
+                meta["status"] = "cancelled"
+                meta["exit_code"] = 128 + sig
+                meta["finished_at"] = utc_now_iso()
+                meta["duration_seconds"] = round(time.monotonic() - started_wall, 3)
+                meta["errors"] = [f"Terminated by signal {sig}."]
+                last_msg_path.write_text("", encoding="utf-8")
+                write_json_atomic(meta_path, meta)
             return 128 + sig
 
         try:
@@ -2065,18 +2272,20 @@ def _execute_codex_run_with_workspace(
             )
             proc_holder["proc"] = proc
         except OSError as exc:
-            meta["status"] = "failed"
-            meta["finished_at"] = utc_now_iso()
-            meta["errors"] = [f"Failed to launch Codex CLI: {exc}"]
-            last_msg_path.write_text("", encoding="utf-8")
-            write_json_atomic(meta_path, meta)
+            with meta_lock:
+                meta["status"] = "failed"
+                meta["finished_at"] = utc_now_iso()
+                meta["errors"] = [f"Failed to launch Codex CLI: {exc}"]
+                last_msg_path.write_text("", encoding="utf-8")
+                write_json_atomic(meta_path, meta)
             sys.stderr.write(f"Error: Failed to launch Codex CLI: {exc}\n")
             return 127
 
-        meta["pid"] = proc.pid
-        meta["pid_start_id"] = get_process_start_id(proc.pid)
-        meta["pgid"] = proc.pid
-        write_json_atomic(meta_path, meta)
+        with meta_lock:
+            meta["pid"] = proc.pid
+            meta["pid_start_id"] = get_process_start_id(proc.pid)
+            meta["pgid"] = proc.pid
+            write_json_atomic(meta_path, meta)
 
         def feed_stdin() -> None:
             assert proc.stdin is not None
@@ -2093,11 +2302,54 @@ def _execute_codex_run_with_workspace(
 
         def drain_stdout() -> None:
             assert proc.stdout is not None
+            last_meta_flush = 0.0
             with events_path.open("w", encoding="utf-8") as ef:
                 for line in proc.stdout:
                     stdout_chunks.append(line)
                     ef.write(line)
                     ef.flush()
+                    stripped = line.strip()
+                    if not stripped.startswith("{"):
+                        continue
+                    try:
+                        ev = json.loads(stripped)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(ev, dict):
+                        continue
+                    ev_type = ev.get("type", "")
+                    urgent = False
+                    updated = False
+                    now_mono = time.monotonic()
+                    with meta_lock:
+                        if ev_type == "thread.started":
+                            tid = ev.get("thread_id") or ev.get("session_id")
+                            if isinstance(tid, str) and tid and meta.get("thread_id") != tid:
+                                meta["thread_id"] = tid
+                                meta["progress"]["last_event_at"] = utc_now_iso()
+                                urgent = True
+                                updated = True
+                        elif ev_type == "item.completed":
+                            item = ev.get("item")
+                            if isinstance(item, dict):
+                                itype = item.get("type", "")
+                                if itype == "command_execution":
+                                    meta["progress"]["completed_commands"] += 1
+                                    meta["progress"]["last_event_at"] = utc_now_iso()
+                                    updated = True
+                                elif itype in ("agent_message", "assistant_message", "message"):
+                                    msg = extract_text_from_item(item)
+                                    if msg:
+                                        meta["progress"]["agent_messages"] += 1
+                                        meta["progress"]["last_message_preview"] = msg.strip()[:160]
+                                        meta["progress"]["last_event_at"] = utc_now_iso()
+                                        updated = True
+                        if updated and (urgent or (now_mono - last_meta_flush) >= 2.0):
+                            try:
+                                write_json_atomic(meta_path, meta)
+                                last_meta_flush = now_mono
+                            except OSError:
+                                pass
 
         def drain_stderr() -> None:
             assert proc.stderr is not None
@@ -2162,7 +2414,7 @@ def _execute_codex_run_with_workspace(
     if last_msg_path.is_file():
         body = last_msg_path.read_text(encoding="utf-8", errors="replace")
     if not body.strip() and parsed["agent_messages"]:
-        body = "\n\n".join(parsed["agent_messages"])
+        body = parsed["agent_messages"][-1]
         last_msg_path.write_text(body, encoding="utf-8")
     elif not last_msg_path.is_file():
         last_msg_path.write_text("", encoding="utf-8")
@@ -2171,6 +2423,7 @@ def _execute_codex_run_with_workspace(
     was_cancelled = cancelled_by_signal is not None or external_cancel
 
     errors_list = list(parsed["errors"])
+    warnings_list = list(parsed["warnings"])
     if was_cancelled:
         status = "cancelled"
         final_rc = (128 + cancelled_by_signal) if cancelled_by_signal is not None else 143
@@ -2188,32 +2441,66 @@ def _execute_codex_run_with_workspace(
     else:
         status = "failed"
         final_rc = proc.returncode if proc.returncode is not None else 1
+        if not errors_list and warnings_list:
+            errors_list.extend(warnings_list)
+
+    rollout_ctx = read_rollout_context_usage(home, resolved_tid)
+    final_model = meta["model"]
+    context_usage: Optional[Dict[str, Any]] = None
+    if rollout_ctx is not None:
+        if not getattr(args, "model", None) and rollout_ctx.get("model"):
+            final_model = rollout_ctx["model"]
+        if rollout_ctx.get("context_tokens") is not None:
+            context_usage = {
+                "context_tokens": rollout_ctx["context_tokens"],
+                "context_window": rollout_ctx["context_window"],
+                "utilization": rollout_ctx["utilization"],
+            }
 
     output_bytes = len(body.encode("utf-8"))
     rendered_body, truncated = render_output_body(body, last_msg_path, max_inline_bytes)
-    meta.update(
-        {
-            "status": status,
-            "thread_id": resolved_tid,
-            "exit_code": final_rc if timed_out or was_cancelled else proc.returncode,
-            "timed_out": timed_out,
-            "finished_at": utc_now_iso(),
-            "duration_seconds": round(time.monotonic() - started_wall, 3),
-            "token_usage": parsed["token_usage"],
-            "errors": errors_list,
-            "output_bytes": output_bytes,
-            "truncated": truncated,
-        }
-    )
-    write_json_atomic(meta_path, meta)
+    with meta_lock:
+        with hold_run_meta_lock(run_dir):
+            meta.update(
+                {
+                    "status": status,
+                    "thread_id": resolved_tid,
+                    "model": final_model,
+                    "exit_code": final_rc if timed_out or was_cancelled else proc.returncode,
+                    "timed_out": timed_out,
+                    "finished_at": utc_now_iso(),
+                    "duration_seconds": round(time.monotonic() - started_wall, 3),
+                    "token_usage": parsed["token_usage"],
+                    "net_new_input_tokens": parsed["net_new_input_tokens"],
+                    "context_usage": context_usage,
+                    "errors": errors_list,
+                    "warnings": warnings_list,
+                    "output_bytes": output_bytes,
+                    "truncated": truncated,
+                }
+            )
+            write_json_atomic(meta_path, meta)
     prune_run_cache(cache_root / "runs", preserve_run_id=run_id)
 
     tok_str = format_token_summary(parsed["token_usage"])
     tid_str = resolved_tid or "none"
     wt_part = f" | worktree={ws['worktree_path']}" if ws["worktree_path"] else ""
+    net_part = (
+        f" | net_in={parsed['net_new_input_tokens']}"
+        if parsed["net_new_input_tokens"] is not None
+        else ""
+    )
+    ctx_part = ""
+    if context_usage is not None and context_usage.get("context_tokens") is not None:
+        if context_usage.get("context_window"):
+            pct = (context_usage["context_tokens"] / context_usage["context_window"]) * 100.0
+            ctx_part = f" | ctx={context_usage['context_tokens']}/{context_usage['context_window']} ({pct:.1f}%)"
+        else:
+            ctx_part = f" | ctx={context_usage['context_tokens']}"
+    warn_part = f" | warnings={len(warnings_list)}" if warnings_list else ""
     header = (
         f"[codex-delegate | run_id={run_id} | thread_id={tid_str} | "
-        f"status={status}{wt_part} | tokens({tok_str}) | output={last_msg_path}]"
+        f"status={status}{wt_part} | tokens({tok_str}){net_part}{ctx_part}{warn_part} | output={last_msg_path}]"
     )
 
     sections: List[str] = [header]
@@ -2242,10 +2529,12 @@ def is_meta_run_active(mdata: Dict[str, Any]) -> bool:
     if mdata.get("status") != "running":
         return False
     pid = mdata.get("pid")
-    if isinstance(pid, int) and is_pid_alive(pid):
+    pid_start_id = mdata.get("pid_start_id") if isinstance(mdata.get("pid_start_id"), str) else None
+    if isinstance(pid, int) and matches_process_identity(pid, pid_start_id):
         return True
     runner_pid = mdata.get("runner_pid")
-    if pid is None and isinstance(runner_pid, int) and is_pid_alive(runner_pid):
+    runner_start_id = mdata.get("runner_start_id") if isinstance(mdata.get("runner_start_id"), str) else None
+    if pid is None and isinstance(runner_pid, int) and matches_process_identity(runner_pid, runner_start_id):
         return True
     return False
 
@@ -2357,27 +2646,31 @@ def handle_cancel(args: argparse.Namespace) -> int:
             while time.monotonic() < wait_deadline and matches_process_identity(runner_pid, runner_start_id):
                 time.sleep(0.03)
 
-        # Ensure meta.json reflects status == "cancelled" even if wrapper had already died
-        try:
-            latest = json.loads(meta_path.read_text(encoding="utf-8"))
-            if isinstance(latest, dict):
-                mdata = latest
-        except (OSError, json.JSONDecodeError):
-            pass
+        # Ensure meta.json reflects status == "cancelled" without racing runner's terminal write
+        with hold_run_meta_lock(run_dir):
+            try:
+                latest = json.loads(meta_path.read_text(encoding="utf-8"))
+                if isinstance(latest, dict):
+                    mdata = latest
+            except (OSError, json.JSONDecodeError):
+                pass
 
-        if mdata.get("status") != "cancelled":
-            mdata["status"] = "cancelled"
-            if mdata.get("finished_at") is None:
-                mdata["finished_at"] = utc_now_iso()
-            if mdata.get("exit_code") is None:
-                mdata["exit_code"] = 143
-            errs = list(mdata.get("errors") or [])
-            if not any("cancel" in str(e).lower() or "signal" in str(e).lower() for e in errs):
-                errs.append("Cancelled via codex_run.py cancel.")
-            mdata["errors"] = errs
-            write_json_atomic(meta_path, mdata)
-
-        cancelled.append(rid)
+            if mdata.get("status") == "running":
+                mdata["status"] = "cancelled"
+                if mdata.get("finished_at") is None:
+                    mdata["finished_at"] = utc_now_iso()
+                if mdata.get("exit_code") is None:
+                    mdata["exit_code"] = 143
+                errs = list(mdata.get("errors") or [])
+                if not any("cancel" in str(e).lower() or "signal" in str(e).lower() for e in errs):
+                    errs.append("Cancelled via codex_run.py cancel.")
+                mdata["errors"] = errs
+                write_json_atomic(meta_path, mdata)
+                cancelled.append(rid)
+            elif mdata.get("status") == "cancelled":
+                cancelled.append(rid)
+            else:
+                already_finished.append(rid)
 
     ok = len(errors) == 0
     payload = {
@@ -2634,7 +2927,12 @@ def build_parser() -> argparse.ArgumentParser:
     start_parser.add_argument(
         "--fresh",
         action="store_true",
-        help="Explicitly confirm starting a brand-new Codex Thread.",
+        help="Explicitly confirm starting a brand-new Codex Thread (disables Codex persistent memories by default).",
+    )
+    start_parser.add_argument(
+        "--with-memories",
+        action="store_true",
+        help="Keep Codex persistent memories enabled even when --fresh is set.",
     )
     start_parser.add_argument(
         "stdin_marker",
@@ -2711,10 +3009,23 @@ def build_parser() -> argparse.ArgumentParser:
     adv_parser.add_argument("--base", help="Focus review on changes against the given base branch/ref.")
     adv_parser.add_argument("--commit", help="Focus review on changes introduced by a commit SHA.")
     adv_parser.add_argument(
+        "--files",
+        "--file",
+        dest="files",
+        action="append",
+        default=[],
+        help="Target file path(s) to focus review on (repeatable; detects Git untracked files).",
+    )
+    adv_parser.add_argument(
         "--fresh",
         action="store_true",
         default=True,
-        help="Run in a brand-new fresh Codex Thread (always enforced on adversarial-review per ADR-0002).",
+        help="Run in a brand-new fresh Codex Thread with persistent memories disabled by default (ADR-0002).",
+    )
+    adv_parser.add_argument(
+        "--with-memories",
+        action="store_true",
+        help="Keep Codex persistent memories enabled during adversarial-review.",
     )
     adv_parser.add_argument(
         "stdin_marker",

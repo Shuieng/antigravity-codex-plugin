@@ -21,18 +21,18 @@ Execute one-shot or multi-turn `Codex Thread` tasks, isolated worktree mutations
 | Subcommand | Purpose & Key Flags |
 | --- | --- |
 | `status` | Preflight launcher chain, live TCP proxy reachability (`proxy_url`, `proxy_reachable`), version, and `~/.codex/config.toml` defaults. |
-| `start` | Start a `Codex Thread` (`read-only` default; `--fresh` records explicit fresh start; `--write` isolates edits in a Git worktree). |
+| `start` | Start a `Codex Thread` (`read-only` default; `--fresh` disables Codex persistent memories by default unless `--with-memories` is passed; `--write` isolates edits in a Git worktree). |
 | `reply <tid\|last>` | Continue a `Codex Thread` (`read-only` default, automatically inspecting the thread's live worktree; `--write` reuses it unless `--new-worktree` is set). |
 | `fork <tid>` | Branch a `Codex Thread` into an independent `Codex Thread` (`--write` allocates a fresh isolated worktree by default). |
 | `review` | Read-only defect review (`--uncommitted` default, `--base <ref>`, `--commit <sha>`, `--title <str>`, or mutually exclusive custom instructions). |
-| `adversarial-review` | Fresh read-only (`--fresh`) skeptical architecture/risk challenge with `file:line` grounding, optional `--spec <path>`, and `--base` / `--uncommitted` / `--commit`. |
-| `cancel` | Terminate active process groups (`<run_id>` or `--all`) via `SIGTERM` -> `SIGKILL` and mark `meta.json` `cancelled`. |
+| `adversarial-review` | Fresh read-only (`--fresh`, memories disabled by default) skeptical architecture/risk challenge with `file:line` grounding, `--spec <path>`, `--files <path>` (untracked-file aware), and `--base` / `--uncommitted` / `--commit`. |
+| `cancel` | Terminate active process groups (`<run_id>` or `--all`) via `SIGTERM` -> `SIGKILL` and mark `meta.json` `cancelled` (never overwriting terminal runs). |
 | `cleanup` | Remove managed `<cache_dir>/worktrees/<run_id>` worktrees (`<run_id>` or `--all`; `--force` overrides active-PID lock) and prune temporary branches. |
 
 **Model & reasoning-effort selection**: Honor explicit user `--model` or `--reasoning-effort` overrides first; otherwise inspect `status` defaults and scale `--reasoning-effort` to task complexity:
 - `medium`: localized API/config lookups, narrow questions, or small single-file edits.
-- `high`: multi-file bug diagnosis, standard diff `review`, `reply`/`fork` follow-ups, and scoped `--write` changes.
-- `xhigh`: deep architectural or concurrency root-cause hunts, repository-wide audits, and `adversarial-review`.
+- `high`: multi-file bug diagnosis, localized section/module reviews, standard diff `review`, `reply`/`fork` follow-ups, and scoped `--write` changes.
+- `xhigh`: repository-wide architectural or concurrency root-cause hunts and `adversarial-review` (specify concise output targets in prompts to avoid long generation tails).
 
 ## Workflow
 
@@ -45,9 +45,10 @@ Execute one-shot or multi-turn `Codex Thread` tasks, isolated worktree mutations
 ### 2. Asynchronous Launch & Reactive Completion
 
 - Launch `start`, `reply`, `fork`, `review`, or `adversarial-review` via `run_command` with `WaitMsBeforeAsync: 500` and `NotificationTimeoutSeconds: 900` (`1800` for `xhigh` audits).
-- Perform independent local work in parallel or end the turn immediately so the `Conversation` wakes reactively when the background task finishes.
-- When output returns `[TRUNCATED: ...]`, read `output=<last_message.md>` directly for full detail. Abort unneeded active runs via `python3 <skill_dir>/scripts/codex_run.py cancel <run_id>`.
-- **Done when**: The `[codex-delegate | run_id=... | thread_id=... | status=succeeded | ... | output=<last_message.md>]` envelope is received.
+- Perform independent local work in parallel or end the turn immediately so the `Conversation` wakes reactively when the background task finishes. While running, live `thread_id` and throttled `progress` counters are persisted in `<cache_dir>/runs/<run_id>/meta.json` alongside streaming `events.jsonl`.
+- **Codex Desktop visibility note**: `codex exec` runs are intentionally excluded from the Codex Desktop sidebar (`source='exec'`). To inspect or attach in a server terminal, run `codex resume --include-non-interactive` or `codex resume <thread_id>`.
+- When output returns `[TRUNCATED: ...]`, read `output=<last_message.md>` directly for full detail. Note non-fatal `warnings` (such as unsupported `service_tier`) in `meta.json`. Abort unneeded active runs via `python3 <skill_dir>/scripts/codex_run.py cancel <run_id>`.
+- **Done when**: The `[codex-delegate | run_id=... | thread_id=... | status=succeeded | ... | net_in=... | output=<last_message.md>]` envelope is received.
 
 ### 3. Isolated `--write` Worktree Diff-Audit & Cleanup
 
@@ -62,8 +63,8 @@ Execute one-shot or multi-turn `Codex Thread` tasks, isolated worktree mutations
 ### 4. Standard `review` vs Fresh `adversarial-review`
 
 - Use `review` (`--uncommitted`, `--base <branch>`, `--commit <sha>`, or standalone custom stdin/`--prompt-file` instructions) for routine bug and regression checks.
-- Use `adversarial-review --fresh` (`--spec <path>`, `--base <branch>` / `--uncommitted` / `--commit <sha>`, optional stdin/`--prompt-file` focus; clean feature branches auto-detect `<merge_base>..HEAD` when selectors are omitted) to challenge assumptions, rollback hazards, and edge cases with `file:line` citations.
+- Use `adversarial-review --fresh` (`--spec <path>`, `--files <path>` when targets may be untracked in Git, `--base <branch>` / `--uncommitted` / `--commit <sha>`, optional stdin/`--prompt-file` focus; clean feature branches auto-detect `<merge_base>..HEAD` when selectors are omitted) to challenge assumptions, rollback hazards, and edge cases with `file:line` citations.
 - After implementing a settled `Resolution Brief` from [codex-roundtable](../codex-roundtable/SKILL.md), run:
   `python3 <skill_dir>/scripts/codex_run.py adversarial-review --fresh --spec <resolution_brief.md> --base <branch> --cwd <repo_root>`
-  so a brand-new `Codex Thread` audits the diff free of co-design confirmation bias.
+  (pass repeatable `--files <path>` if modified files are untracked in Git so the reviewer reads them directly instead of seeing an empty `git diff`) so a brand-new `Codex Thread` with memories disabled audits the change free of co-design confirmation bias.
 - **Done when**: Every surfaced finding is verified against repository `file:line` evidence and reported in the user's conversation language with `thread_id` and `last_message.md`.
