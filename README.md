@@ -88,15 +88,28 @@ flowchart LR
 
 ## Quick Install & Rollback
 
+### Option A: One-Command Install from GitHub (`agy` CLI)
+
+```bash
+agy plugin install https://github.com/yss-off/antigravity-codex-plugin
+```
+
+### Option B: Clean Runtime Copy & Standalone Skill Backup (`install_local.sh`)
+
+Use `install_local.sh` if you want only runtime assets copied into `~/.gemini/config/plugins/codex-delegate` (no `.git`, `tests`, or `docs`), automatic backup/restore of pre-existing standalone `codex-roundtable` / `codex-delegate` skills, or symlink-based live plugin development:
+
 ```bash
 git clone https://github.com/yss-off/antigravity-codex-plugin.git
 cd antigravity-codex-plugin
 
-# Install clean runtime symlinks into ~/.gemini/config/plugins/codex-delegate
-# and automatically back up any existing standalone codex-roundtable / codex-delegate skills
+# Recommended (default): copy standalone runtime assets into ~/.gemini/config/plugins/codex-delegate
+# Works across both Antigravity App/IDE and `agy` CLI, and stays intact even if this clone moves or is deleted
 ./scripts/install_local.sh install
 
-# Inspect plugin symlink targets and backup status (human-readable or --json)
+# Developer live-edit mode: symlink runtime assets directly to this checkout
+./scripts/install_local.sh install --link
+
+# Inspect install mode (copy vs link), runtime assets, and backup status (human-readable or --json)
 ./scripts/install_local.sh status
 ./scripts/install_local.sh status --json
 ```
@@ -104,19 +117,22 @@ cd antigravity-codex-plugin
 Once installed, verify the plugin inside Antigravity at `customization://codex-delegate`, and check local Codex CLI readiness:
 
 ```bash
-python3 skills/codex-delegate/scripts/codex_run.py status
+python3 ~/.gemini/config/plugins/codex-delegate/skills/codex-delegate/scripts/codex_run.py status
 ```
 
 ### Clean Uninstall & Automatic Standalone Skill Restore
 
 ```bash
-# Removes ~/.gemini/config/plugins/codex-delegate and restores any backed-up
-# standalone codex-roundtable and codex-delegate skills from ~/.cache/codex-delegate/backup/
+# If installed via install_local.sh (removes ~/.gemini/config/plugins/codex-delegate and restores
+# any backed-up standalone codex-roundtable / codex-delegate skills from ~/.cache/codex-delegate/backup/):
 ./scripts/install_local.sh uninstall
+
+# If installed directly via `agy plugin install`:
+agy plugin uninstall codex-delegate
 ```
 
 > [!TIP]
-> Custom paths are supported via `GEMINI_CONFIG_DIR` (defaults to `$HOME/.gemini/config`) and `CODEX_DELEGATE_CACHE_DIR` (defaults to `${XDG_CACHE_HOME:-$HOME/.cache}/codex-delegate`). Only runtime assets (`plugin.json`, `README.md`, `assets`, `rules`, `skills`) are symlinked—`.git`, `tests`, `docs`, `scripts`, and `.scratch` never pollute the Antigravity plugins directory.
+> Custom paths are supported via `GEMINI_CONFIG_DIR` (defaults to `$HOME/.gemini/config`) and `CODEX_DELEGATE_CACHE_DIR` (defaults to `${XDG_CACHE_HOME:-$HOME/.cache}/codex-delegate`). Default `install` copies only runtime assets (`plugin.json`, `README.md`, `assets`, `rules`, `skills`) with `__pycache__` stripped—`.git`, `tests`, `docs`, `scripts`, and `.scratch` never pollute the Antigravity plugins directory, and `agy plugin list` discovers all bundled skills and rules cleanly.
 
 ---
 

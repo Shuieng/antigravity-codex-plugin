@@ -40,15 +40,22 @@ json_escape() {
 
 usage() {
   cat <<'EOF'
-Usage: install_local.sh [install|uninstall|status|--help] [--json]
+Usage: install_local.sh [install|uninstall|status|--help] [--copy|--link] [--json]
 
 Manage local installation of the codex-delegate Antigravity plugin.
 
 Subcommands:
-  install     Symlink clean runtime plugin assets and back up standalone skills (default)
-  uninstall   Remove plugin symlinks and restore backed-up standalone skills
-  status      Show plugin directory, symlink targets, and backup state
+  install     Copy clean runtime plugin assets and back up standalone skills (default)
+  uninstall   Remove installed plugin directory and restore backed-up standalone skills
+  status      Show plugin directory, install mode, runtime assets, and backup state
   -h, --help  Show this help message
+
+Install Options:
+  --copy      Install clean standalone copies of runtime assets (default)
+  --link      Symlink runtime assets directly to this checkout for live development
+
+Status Options:
+  --json      Print machine-readable JSON status output
 
 Environment Variables:
   GEMINI_CONFIG_DIR         Antigravity config root (default: $HOME/.gemini/config)
@@ -209,6 +216,7 @@ backup_standalone_skills_if_present() {
 }
 
 do_install() {
+  local mode="$1"
   guard_repo_plugin_overlap
 
   local item existing base dst
@@ -241,13 +249,23 @@ do_install() {
 
   for item in "${RUNTIME_ITEMS[@]}"; do
     dst="${PLUGIN_DIR}/${item}"
-    if [[ ! -L "${dst}" && -d "${dst}" ]]; then
+    if [[ -L "${dst}" || -f "${dst}" ]]; then
+      rm -f "${dst}"
+    elif [[ -d "${dst}" ]]; then
       rm -rf "${dst}"
     fi
-    ln -snf "${REPO_ROOT}/${item}" "${dst}"
+    if [[ "${mode}" == "link" ]]; then
+      ln -snf "${REPO_ROOT}/${item}" "${dst}"
+    else
+      cp -RPp "${REPO_ROOT}/${item}" "${dst}"
+    fi
   done
 
-  echo "[OK] Installed ${PLUGIN_NAME} at ${PLUGIN_DIR}"
+  if [[ "${mode}" == "copy" ]]; then
+    find "${PLUGIN_DIR}" -depth \( -name '__pycache__' -o -name '*.pyc' -o -name '*.pyo' \) -exec rm -rf {} +
+  fi
+
+  echo "[OK] Installed ${PLUGIN_NAME} (${mode} mode) at ${PLUGIN_DIR}"
 }
 
 do_uninstall() {
@@ -310,15 +328,44 @@ resolve_symlink_target() {
   printf '%s' "${raw_target}"
 }
 
+is_valid_copied_item() {
+  local item_path="$1"
+  local expected="$2"
+  if [[ -L "${item_path}" ]]; then
+    return 1
+  fi
+  if [[ -f "${expected}" ]]; then
+    [[ -f "${item_path}" ]]
+    return $?
+  fi
+  if [[ -d "${expected}" ]]; then
+    if [[ ! -d "${item_path}" ]]; then
+      return 1
+    fi
+    local src_file rel_path dst_file
+    while IFS= read -r -d '' src_file; do
+      rel_path="${src_file#"${expected}/"}"
+      dst_file="${item_path}/${rel_path}"
+      if [[ ! -f "${dst_file}" || -L "${dst_file}" ]]; then
+        return 1
+      fi
+    done < <(find "${expected}" \( -name '__pycache__' -prune \) -o \( -type f ! -name '*.pyc' ! -name '*.pyo' -print0 \))
+    return 0
+  fi
+  return 1
+}
+
 do_status() {
   local json_mode="$1"
   local plugin_dir_exists="false"
   local installed="false"
+  local install_mode="none"
   local all_links_valid="true"
+  local all_copies_valid="true"
   local standalone_present="false"
   local backup_present="false"
   local manifest_present="false"
-  local item link_path resolved expected idx total val comma skill_name sp bp
+  local item item_path resolved expected idx total val itype ipresent comma skill_name sp bp
 
   if [[ -d "${PLUGIN_DIR}" && ! -L "${PLUGIN_DIR}" ]]; then
     plugin_dir_exists="true"
@@ -348,34 +395,90 @@ do_status() {
   fi
 
   local link_targets=()
+  local item_types=()
+  local item_presents=()
   for item in "${RUNTIME_ITEMS[@]}"; do
-    link_path="${PLUGIN_DIR}/${item}"
+    item_path="${PLUGIN_DIR}/${item}"
     expected="${REPO_ROOT}/${item}"
-    if [[ "${plugin_dir_exists}" == "true" && -L "${link_path}" ]]; then
-      resolved="$(resolve_symlink_target "${link_path}")"
+    if [[ "${plugin_dir_exists}" == "true" && -L "${item_path}" ]]; then
+      resolved="$(resolve_symlink_target "${item_path}")"
       link_targets+=("${resolved}")
-      if [[ ! -e "${link_path}" || "${resolved}" != "${expected}" ]]; then
+      item_types+=("symlink")
+      all_copies_valid="false"
+      if [[ -e "${item_path}" ]]; then
+        item_presents+=("true")
+      else
+        item_presents+=("false")
+      fi
+      if [[ ! -e "${item_path}" || "${resolved}" != "${expected}" ]]; then
         all_links_valid="false"
+      fi
+    elif [[ "${plugin_dir_exists}" == "true" && -e "${item_path}" ]]; then
+      link_targets+=("")
+      item_presents+=("true")
+      all_links_valid="false"
+      if is_valid_copied_item "${item_path}" "${expected}"; then
+        item_types+=("copy")
+      else
+        item_types+=("broken")
+        all_copies_valid="false"
       fi
     else
       link_targets+=("")
+      item_types+=("missing")
+      item_presents+=("false")
       all_links_valid="false"
+      all_copies_valid="false"
     fi
   done
 
-  if [[ "${plugin_dir_exists}" == "true" && "${all_links_valid}" == "true" ]]; then
-    installed="true"
+  if [[ "${plugin_dir_exists}" == "true" ]]; then
+    if [[ "${all_copies_valid}" == "true" ]]; then
+      installed="true"
+      install_mode="copy"
+    elif [[ "${all_links_valid}" == "true" ]]; then
+      installed="true"
+      install_mode="link"
+    else
+      install_mode="broken"
+    fi
   fi
 
   if [[ "${json_mode}" == "true" ]]; then
     printf '{\n'
     printf '  "installed": %s,\n' "${installed}"
+    printf '  "install_mode": "%s",\n' "$(json_escape "${install_mode}")"
     printf '  "repo_root": "%s",\n' "$(json_escape "${REPO_ROOT}")"
     printf '  "gemini_config_dir": "%s",\n' "$(json_escape "${GEMINI_CONFIG_DIR}")"
     printf '  "plugin_dir": "%s",\n' "$(json_escape "${PLUGIN_DIR}")"
     printf '  "plugin_dir_exists": %s,\n' "${plugin_dir_exists}"
-    printf '  "symlinks": {\n'
+    printf '  "runtime_items": {\n'
     total="${#RUNTIME_ITEMS[@]}"
+    for ((idx = 0; idx < total; idx++)); do
+      comma=","
+      if ((idx == total - 1)); then
+        comma=""
+      fi
+      val="${link_targets[$idx]}"
+      itype="${item_types[$idx]}"
+      ipresent="${item_presents[$idx]}"
+      if [[ -n "${val}" ]]; then
+        printf '    "%s": {"present": %s, "type": "%s", "target": "%s"}%s\n' \
+          "$(json_escape "${RUNTIME_ITEMS[$idx]}")" \
+          "${ipresent}" \
+          "$(json_escape "${itype}")" \
+          "$(json_escape "${val}")" \
+          "${comma}"
+      else
+        printf '    "%s": {"present": %s, "type": "%s", "target": null}%s\n' \
+          "$(json_escape "${RUNTIME_ITEMS[$idx]}")" \
+          "${ipresent}" \
+          "$(json_escape "${itype}")" \
+          "${comma}"
+      fi
+    done
+    printf '  },\n'
+    printf '  "symlinks": {\n'
     for ((idx = 0; idx < total; idx++)); do
       comma=","
       if ((idx == total - 1)); then
@@ -429,15 +532,25 @@ do_status() {
   fi
 
   echo "installed: ${installed}"
+  echo "install_mode: ${install_mode}"
   echo "repo_root: ${REPO_ROOT}"
   echo "gemini_config_dir: ${GEMINI_CONFIG_DIR}"
   echo "plugin_dir: ${PLUGIN_DIR}"
   echo "plugin_dir_exists: ${plugin_dir_exists}"
   for ((idx = 0; idx < ${#RUNTIME_ITEMS[@]}; idx++)); do
     val="${link_targets[$idx]}"
-    if [[ -n "${val}" ]]; then
+    itype="${item_types[$idx]}"
+    if [[ "${itype}" == "symlink" ]]; then
+      echo "item_${RUNTIME_ITEMS[$idx]}: symlink -> ${val}"
       echo "symlink_${RUNTIME_ITEMS[$idx]}: ${val}"
+    elif [[ "${itype}" == "copy" ]]; then
+      echo "item_${RUNTIME_ITEMS[$idx]}: copy"
+      echo "symlink_${RUNTIME_ITEMS[$idx]}: none"
+    elif [[ "${itype}" == "broken" ]]; then
+      echo "item_${RUNTIME_ITEMS[$idx]}: broken"
+      echo "symlink_${RUNTIME_ITEMS[$idx]}: none"
     else
+      echo "item_${RUNTIME_ITEMS[$idx]}: missing"
       echo "symlink_${RUNTIME_ITEMS[$idx]}: missing"
     fi
   done
@@ -458,6 +571,8 @@ do_status() {
 }
 
 SUBCOMMAND="install"
+INSTALL_MODE="copy"
+INSTALL_MODE_EXPLICIT=""
 JSON_MODE="false"
 if [[ $# -gt 0 ]]; then
   case "$1" in
@@ -469,6 +584,8 @@ if [[ $# -gt 0 ]]; then
       SUBCOMMAND="$1"
       shift
       ;;
+    --copy|--link|--json)
+      ;;
     *)
       echo "Error: Unknown subcommand or option: $1" >&2
       usage >&2
@@ -479,6 +596,25 @@ fi
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --copy|--link)
+      if [[ "${SUBCOMMAND}" != "install" ]]; then
+        echo "Error: $1 is only supported with the 'install' subcommand." >&2
+        usage >&2
+        exit 2
+      fi
+      if [[ -n "${INSTALL_MODE_EXPLICIT}" && "${INSTALL_MODE_EXPLICIT}" != "$1" ]]; then
+        echo "Error: Cannot combine --copy and --link." >&2
+        usage >&2
+        exit 2
+      fi
+      INSTALL_MODE_EXPLICIT="$1"
+      if [[ "$1" == "--link" ]]; then
+        INSTALL_MODE="link"
+      else
+        INSTALL_MODE="copy"
+      fi
+      shift
+      ;;
     --json)
       if [[ "${SUBCOMMAND}" != "status" ]]; then
         echo "Error: --json is only supported with the 'status' subcommand." >&2
@@ -502,7 +638,7 @@ done
 
 case "${SUBCOMMAND}" in
   install)
-    do_install
+    do_install "${INSTALL_MODE}"
     ;;
   uninstall)
     do_uninstall

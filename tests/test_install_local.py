@@ -67,7 +67,7 @@ def run_installer(args: list[str], *, env: dict[str, str]) -> subprocess.Complet
     )
 
 
-def test_install_creates_clean_runtime_only_symlinks(tmp_path: Path) -> None:
+def test_default_install_copies_clean_runtime_assets_without_symlinks_or_pycache(tmp_path: Path) -> None:
     assert INSTALL_SCRIPT.is_file(), f"Missing installer script at {INSTALL_SCRIPT}"
     assert os.access(INSTALL_SCRIPT, os.X_OK), "scripts/install_local.sh must be executable"
 
@@ -91,10 +91,19 @@ def test_install_creates_clean_runtime_only_symlinks(tmp_path: Path) -> None:
     assert installed_names.isdisjoint(FORBIDDEN_DEV_ITEMS)
 
     for name in EXPECTED_RUNTIME_ITEMS:
-        link_path = plugin_dir / name
-        assert link_path.is_symlink(), f"Expected {link_path} to be a symlink"
-        assert link_path.resolve() == (REPO_ROOT / name).resolve()
-        assert link_path.exists(), f"Symlink target for {name} must exist"
+        installed_path = plugin_dir / name
+        assert installed_path.exists(), f"Copied runtime asset {name} must exist"
+        assert not installed_path.is_symlink(), f"Default install must copy {name}, not symlink it"
+        if (REPO_ROOT / name).is_dir():
+            assert installed_path.is_dir()
+        else:
+            assert installed_path.is_file()
+            assert installed_path.read_bytes() == (REPO_ROOT / name).read_bytes()
+
+    assert (plugin_dir / "skills" / "codex-delegate" / "scripts" / "codex_run.py").is_file()
+    assert (plugin_dir / "skills" / "codex-roundtable" / "scripts" / "roundtable_ctl.py").is_file()
+    assert list(plugin_dir.rglob("__pycache__")) == []
+    assert list(plugin_dir.rglob("*.pyc")) == []
 
 
 def test_reinstall_is_idempotent_replaces_whole_dir_symlink_and_purges_stale_entries(
@@ -252,6 +261,7 @@ def test_status_and_default_home_xdg_resolution(tmp_path: Path) -> None:
     st_kv = run_installer(["status"], env=env)
     assert st_kv.returncode == 0, st_kv.stderr
     assert "installed: true" in st_kv.stdout
+    assert "install_mode: copy" in st_kv.stdout
     assert f"plugin_dir: {expected_gemini_dir / 'plugins' / 'codex-delegate'}" in st_kv.stdout
     assert "backup_present: true" in st_kv.stdout
 
@@ -259,12 +269,18 @@ def test_status_and_default_home_xdg_resolution(tmp_path: Path) -> None:
     assert st_json.returncode == 0, st_json.stderr
     data_after = json.loads(st_json.stdout)
     assert data_after["installed"] is True
+    assert data_after["install_mode"] == "copy"
     assert data_after["plugin_dir_exists"] is True
     assert data_after["standalone_skill_present"] is False
     assert data_after["backup_present"] is True
     assert data_after["backup_path"] == str(expected_cache_dir / "backup" / "codex-roundtable")
     for item in EXPECTED_RUNTIME_ITEMS:
-        assert Path(data_after["symlinks"][item]).resolve() == (REPO_ROOT / item).resolve()
+        assert data_after["symlinks"][item] is None
+        assert data_after["runtime_items"][item] == {
+            "present": True,
+            "type": "copy",
+            "target": None,
+        }
 
     # 3. Status after uninstall
     assert run_installer(["uninstall"], env=env).returncode == 0
@@ -300,7 +316,9 @@ def test_installer_and_bilingual_readmes_are_complete_and_free_of_personal_paths
     shared_required_tokens = [
         "codex-delegate",
         "codex-roundtable",
+        "agy plugin install https://github.com/yss-off/antigravity-codex-plugin",
         "install_local.sh",
+        "--link",
         "customization://codex-delegate",
         "status",
         "start",
@@ -459,6 +477,68 @@ def test_install_and_uninstall_backup_and_restore_both_standalone_skills_and_esc
     assert (del_skill / "SKILL.md").read_text(encoding="utf-8") == "standalone-delegate-v1"
     assert not rt_backup.exists()
     assert not del_backup.exists()
+
+
+def test_link_mode_switching_broken_copy_detection_and_flag_validation(tmp_path: Path) -> None:
+    env, _home, gemini_dir, _cache_dir = make_isolated_env(tmp_path)
+    plugin_dir = gemini_dir / "plugins" / "codex-delegate"
+
+    # 1. Invalid option combinations fail with exit code 2
+    assert run_installer(["status", "--link"], env=env).returncode == 2
+    assert run_installer(["uninstall", "--link"], env=env).returncode == 2
+    assert run_installer(["install", "--copy", "--link"], env=env).returncode == 2
+    assert run_installer(["--json"], env=env).returncode == 2
+
+    # 2. `--link` (with or without explicit `install`) creates dev-mode symlinks
+    res_link = run_installer(["--link"], env=env)
+    assert res_link.returncode == 0, res_link.stderr
+    for name in EXPECTED_RUNTIME_ITEMS:
+        link_path = plugin_dir / name
+        assert link_path.is_symlink()
+        assert link_path.resolve() == (REPO_ROOT / name).resolve()
+
+    st_link = json.loads(run_installer(["status", "--json"], env=env).stdout)
+    assert st_link["installed"] is True
+    assert st_link["install_mode"] == "link"
+    for name in EXPECTED_RUNTIME_ITEMS:
+        assert Path(st_link["symlinks"][name]).resolve() == (REPO_ROOT / name).resolve()
+        assert st_link["runtime_items"][name]["type"] == "symlink"
+        assert st_link["runtime_items"][name]["present"] is True
+
+    # 3. Switching from `--link` to default `copy` replaces symlinks with independent copies
+    #    without mutating REPO_ROOT or creating nested skills/skills directories
+    res_copy = run_installer(["install"], env=env)
+    assert res_copy.returncode == 0, res_copy.stderr
+    for name in EXPECTED_RUNTIME_ITEMS:
+        item_path = plugin_dir / name
+        assert item_path.exists() and not item_path.is_symlink()
+    assert not (REPO_ROOT / "skills" / "skills").exists()
+    assert not (REPO_ROOT / "rules" / "rules").exists()
+    assert not (REPO_ROOT / "assets" / "assets").exists()
+
+    # Mutating copied file does not mutate REPO_ROOT
+    copied_readme = plugin_dir / "README.md"
+    original_repo_readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    copied_readme.write_text("local-copy-edit", encoding="utf-8")
+    assert (REPO_ROOT / "README.md").read_text(encoding="utf-8") == original_repo_readme
+
+    # Deleting an essential inner runtime script marks the copy installation broken
+    (plugin_dir / "skills" / "codex-delegate" / "scripts" / "codex_run.py").unlink()
+    st_broken_kv = run_installer(["status"], env=env)
+    assert "install_mode: broken" in st_broken_kv.stdout
+    assert "item_skills: broken" in st_broken_kv.stdout
+    st_broken = json.loads(run_installer(["status", "--json"], env=env).stdout)
+    assert st_broken["installed"] is False
+    assert st_broken["install_mode"] == "broken"
+
+    # 4. Switching back to `install --link` repairs cleanly back to symlink mode
+    res_relink = run_installer(["install", "--link"], env=env)
+    assert res_relink.returncode == 0, res_relink.stderr
+    st_relink = json.loads(run_installer(["status", "--json"], env=env).stdout)
+    assert st_relink["installed"] is True
+    assert st_relink["install_mode"] == "link"
+    assert (REPO_ROOT / "skills" / "codex-delegate" / "scripts" / "codex_run.py").is_file()
+
 
 
 

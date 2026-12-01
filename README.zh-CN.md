@@ -88,15 +88,28 @@ flowchart LR
 
 ## 快速安装、状态检查与无损回滚
 
+### 方式一：通过 `agy` CLI 从 GitHub 一键安装
+
+```bash
+agy plugin install https://github.com/yss-off/antigravity-codex-plugin
+```
+
+### 方式二：纯净运行时拷贝与旧版独立技能自动备份（`install_local.sh`）
+
+如果你希望只把纯净运行时文件拷入 `~/.gemini/config/plugins/codex-delegate`（不带 `.git`、`tests`、`docs`），自动备份/恢复之前手动安装过的独立 `codex-roundtable` / `codex-delegate` 技能，或在本地开发时开启软链接热更新，请使用仓库自带脚本：
+
 ```bash
 git clone https://github.com/yss-off/antigravity-codex-plugin.git
 cd antigravity-codex-plugin
 
-# 将纯净运行时资产软链至 ~/.gemini/config/plugins/codex-delegate
-# 若原先存在独立的 codex-roundtable 或 codex-delegate 技能目录，会自动安全备份至缓存目录
+# 推荐（默认实体拷贝模式）：将纯净运行时资产独立复制到 ~/.gemini/config/plugins/codex-delegate
+# 兼容 Antigravity 桌面端/IDE 与 `agy` CLI 双端识别，且后续移动或删除源码目录不影响已安装插件
 ./scripts/install_local.sh install
 
-# 查看安装状态、软链目标与备份状态（支持键值文本或 --json）
+# 开发者调试模式（可选）：将运行时资产软链至当前仓库，方便本地改代码实时联调
+./scripts/install_local.sh install --link
+
+# 查看安装模式（copy / link）、资产完整性与备份状态（支持键值文本或 --json）
 ./scripts/install_local.sh status
 ./scripts/install_local.sh status --json
 ```
@@ -104,19 +117,22 @@ cd antigravity-codex-plugin
 安装完成后，可在 Antigravity 中打开 `customization://codex-delegate` 查看插件状态，并运行预检命令确认本机 Codex CLI 就绪：
 
 ```bash
-python3 skills/codex-delegate/scripts/codex_run.py status
+python3 ~/.gemini/config/plugins/codex-delegate/skills/codex-delegate/scripts/codex_run.py status
 ```
 
 ### 一键卸载与原有独立技能恢复
 
 ```bash
-# 移除 ~/.gemini/config/plugins/codex-delegate，并从 ~/.cache/codex-delegate/backup/
-# 自动恢复安装前备份的独立 codex-roundtable 与 codex-delegate 技能目录
+# 若通过 install_local.sh 安装（移除插件目录，并从 ~/.cache/codex-delegate/backup/
+# 自动恢复安装前备份的独立 codex-roundtable 与 codex-delegate 技能目录）：
 ./scripts/install_local.sh uninstall
+
+# 若直接通过 `agy plugin install` 安装：
+agy plugin uninstall codex-delegate
 ```
 
 > [!TIP]
-> 安装脚本支持通过环境变量 `GEMINI_CONFIG_DIR`（默认 `$HOME/.gemini/config`）和 `CODEX_DELEGATE_CACHE_DIR`（默认 `${XDG_CACHE_HOME:-$HOME/.cache}/codex-delegate`）自定义路径。安装时仅软链运行时必需项（`plugin.json`、`README.md`、`assets`、`rules`、`skills`），自动排除 `.git`、`tests`、`docs`、`scripts` 与 `.scratch`。
+> 安装脚本支持通过环境变量 `GEMINI_CONFIG_DIR`（默认 `$HOME/.gemini/config`）和 `CODEX_DELEGATE_CACHE_DIR`（默认 `${XDG_CACHE_HOME:-$HOME/.cache}/codex-delegate`）自定义路径。默认 `install` 仅复制运行时必需项（`plugin.json`、`README.md`、`assets`、`rules`、`skills`）并自动剔除 `__pycache__`，不把 `.git`、`tests`、`docs`、`scripts` 与 `.scratch` 带入插件目录，确保桌面端与 `agy plugin list` 均能完整识别全部技能与规则。
 
 ---
 
