@@ -82,7 +82,7 @@ def test_default_install_copies_clean_runtime_assets_without_symlinks_or_pycache
     res = run_installer(["install"], env=env)
     assert res.returncode == 0, res.stderr
 
-    plugin_dir = gemini_dir / "plugins" / "codex-delegate"
+    plugin_dir = gemini_dir / "plugins" / "antigravity-codex-plugin"
     assert plugin_dir.is_dir()
     assert not plugin_dir.is_symlink(), "Plugin directory itself must be a real directory, not a whole-repo symlink"
 
@@ -117,7 +117,7 @@ def test_reinstall_is_idempotent_replaces_whole_dir_symlink_and_purges_stale_ent
     legacy_target = tmp_path / "legacy_plugin_checkout"
     legacy_target.mkdir()
     (legacy_target / "marker.txt").write_text("keep-me", encoding="utf-8")
-    plugin_dir = plugins_parent / "codex-delegate"
+    plugin_dir = plugins_parent / "antigravity-codex-plugin"
     plugin_dir.symlink_to(legacy_target)
 
     # Default subcommand (no args) should replace the whole-dir symlink without mutating legacy_target
@@ -200,7 +200,7 @@ def test_uninstall_removes_plugin_restores_backup_and_preserves_existing_standal
     (standalone_dir / "refs" / "guide.md").write_text("guide-v1", encoding="utf-8")
 
     assert run_installer(["install"], env=env).returncode == 0
-    plugin_dir = gemini_dir / "plugins" / "codex-delegate"
+    plugin_dir = gemini_dir / "plugins" / "antigravity-codex-plugin"
     backup_dir = cache_dir / "backup" / "codex-roundtable"
     assert plugin_dir.is_dir()
     assert backup_dir.is_dir()
@@ -250,7 +250,7 @@ def test_status_and_default_home_xdg_resolution(tmp_path: Path) -> None:
     assert st_before.returncode == 0, st_before.stderr
     data_before = json.loads(st_before.stdout)
     assert data_before["installed"] is False
-    assert data_before["plugin_dir"] == str(home_dir / ".gemini" / "config" / "plugins" / "codex-delegate")
+    assert data_before["plugin_dir"] == str(home_dir / ".gemini" / "config" / "plugins" / "antigravity-codex-plugin")
     assert data_before["plugin_dir_exists"] is False
     assert data_before["standalone_skill_present"] is True
     assert data_before["backup_present"] is False
@@ -262,7 +262,7 @@ def test_status_and_default_home_xdg_resolution(tmp_path: Path) -> None:
     assert st_kv.returncode == 0, st_kv.stderr
     assert "installed: true" in st_kv.stdout
     assert "install_mode: copy" in st_kv.stdout
-    assert f"plugin_dir: {expected_gemini_dir / 'plugins' / 'codex-delegate'}" in st_kv.stdout
+    assert f"plugin_dir: {expected_gemini_dir / 'plugins' / 'antigravity-codex-plugin'}" in st_kv.stdout
     assert "backup_present: true" in st_kv.stdout
 
     st_json = run_installer(["status", "--json"], env=env)
@@ -314,12 +314,13 @@ def test_installer_and_bilingual_readmes_are_complete_and_free_of_personal_paths
 
     # Required English & Chinese technical references across both docs
     shared_required_tokens = [
+        "antigravity-codex-plugin",
         "codex-delegate",
         "codex-roundtable",
         "agy plugin install https://github.com/yss-off/antigravity-codex-plugin",
         "install_local.sh",
         "--link",
-        "customization://codex-delegate",
+        "customization://antigravity-codex-plugin",
         "status",
         "start",
         "reply",
@@ -350,9 +351,9 @@ def test_self_wipe_guard_refuses_install_and_uninstall_when_plugin_dir_overlaps_
 ) -> None:
     import shutil
 
-    # Create a standalone checkout directly at $GEMINI_CONFIG_DIR/plugins/codex-delegate
+    # Create a standalone checkout directly at $GEMINI_CONFIG_DIR/plugins/antigravity-codex-plugin
     real_gemini_dir = tmp_path / "real_gemini_config"
-    direct_repo = real_gemini_dir / "plugins" / "codex-delegate"
+    direct_repo = real_gemini_dir / "plugins" / "antigravity-codex-plugin"
     direct_repo.mkdir(parents=True)
     for item in ("plugin.json", "README.md", "assets", "rules", "skills", "scripts"):
         src = REPO_ROOT / item
@@ -481,7 +482,7 @@ def test_install_and_uninstall_backup_and_restore_both_standalone_skills_and_esc
 
 def test_link_mode_switching_broken_copy_detection_and_flag_validation(tmp_path: Path) -> None:
     env, _home, gemini_dir, _cache_dir = make_isolated_env(tmp_path)
-    plugin_dir = gemini_dir / "plugins" / "codex-delegate"
+    plugin_dir = gemini_dir / "plugins" / "antigravity-codex-plugin"
 
     # 1. Invalid option combinations fail with exit code 2
     assert run_installer(["status", "--link"], env=env).returncode == 2

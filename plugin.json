@@ -1,6 +1,6 @@
 {
-  "name": "codex-delegate",
-  "displayName": "Codex Delegate",
+  "name": "antigravity-codex-plugin",
+  "displayName": "Antigravity Codex Plugin",
   "version": "0.1.0",
   "description": "Asynchronous Codex CLI delegation, isolated worktree mutations, adversarial code reviews, and evidence-gated three-way roundtables without synchronous MCP timeouts.",
   "logo": "assets/logo.svg",

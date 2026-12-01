@@ -2,7 +2,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset=".github/assets/hero-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset=".github/assets/hero-light.svg">
-    <img src=".github/assets/hero-light.svg" alt="codex-delegate 主视觉横幅" width="100%">
+    <img src=".github/assets/hero-light.svg" alt="antigravity-codex-plugin 主视觉横幅" width="100%">
   </picture>
 
   <br><br>
@@ -18,7 +18,7 @@
     <a href="README.md">English</a> · <strong>简体中文</strong>
     &nbsp;&nbsp;|&nbsp;&nbsp;
     <a href="#快速开始">快速开始</a> ·
-    <a href="#为什么用-codex-delegate">痛点对比</a> ·
+    <a href="#为什么用-antigravity-codex-plugin">痛点对比</a> ·
     <a href="#核心工作流">核心工作流</a> ·
     <a href="#系统架构">系统架构</a> ·
     <a href="#cli-速查手册">CLI 速查</a>
@@ -35,13 +35,13 @@
 agy plugin install https://github.com/yss-off/antigravity-codex-plugin
 ```
 
-安装后可在 Antigravity 中打开 `customization://codex-delegate` 查看状态，并执行一次预检确认本机 Codex CLI 就绪：
+安装后可在 Antigravity 中打开 `customization://antigravity-codex-plugin` 查看状态，并执行一次预检确认本机 Codex CLI 就绪：
 
 ```bash
-python3 ~/.gemini/config/plugins/codex-delegate/skills/codex-delegate/scripts/codex_run.py status
+python3 ~/.gemini/config/plugins/antigravity-codex-plugin/skills/codex-delegate/scripts/codex_run.py status
 ```
 
-接着直接在任意 Antigravity `Conversation` 中用自然语言触发即可：
+接着直接在任意 Antigravity `Conversation` 中用自然语言触发内置的 `codex-delegate` 与 `codex-roundtable` 技能即可：
 
 | 使用场景 | 对话中直接这样说 |
 | :--- | :--- |
@@ -55,7 +55,7 @@ python3 ~/.gemini/config/plugins/codex-delegate/skills/codex-delegate/scripts/co
 
 <br>
 
-如果你希望只把纯净运行时文件（`plugin.json`、`README.md`、`assets`、`rules`、`skills`，自动剔除 `__pycache__`）独立拷入 `~/.gemini/config/plugins/codex-delegate`，自动备份/恢复之前手动安装过的独立 `codex-roundtable` / `codex-delegate` 技能，或在本地开发时开启软链接热更新，请使用仓库脚本：
+如果你希望只把纯净运行时文件（`plugin.json`、`README.md`、`assets`、`rules`、`skills`，自动剔除 `__pycache__`）独立拷入 `~/.gemini/config/plugins/antigravity-codex-plugin`，自动备份/恢复之前手动安装过的独立 `codex-roundtable` / `codex-delegate` 技能，或在本地开发时开启软链接热更新，请使用仓库脚本：
 
 ```bash
 git clone https://github.com/yss-off/antigravity-codex-plugin.git
@@ -75,17 +75,17 @@ cd antigravity-codex-plugin
 ./scripts/install_local.sh uninstall
 ```
 
-*（若直接通过 `agy plugin install` 安装，卸载请运行 `agy plugin uninstall codex-delegate`；脚本支持通过 `GEMINI_CONFIG_DIR` 与 `CODEX_DELEGATE_CACHE_DIR` 自定义路径。）*
+*（若直接通过 `agy plugin install` 安装，卸载请运行 `agy plugin uninstall antigravity-codex-plugin`；脚本支持通过 `GEMINI_CONFIG_DIR` 与 `CODEX_DELEGATE_CACHE_DIR` 自定义路径。）*
 
 </details>
 
 ---
 
-## 为什么用 `codex-delegate`？
+## 为什么用 `antigravity-codex-plugin`？
 
 通过传统同步 MCP 工具调用 Codex，既会在 **3 分钟硬超时墙** 处被中途强杀，也容易在多智能体讨论中出现锚定偏误、礼貌性顺从与自我审查盲区。
 
-| 核心痛点 | 传统同步调用 | 使用 `codex-delegate` 之后 |
+| 核心痛点 | 传统同步调用 | 使用 `antigravity-codex-plugin` 之后 |
 | :--- | :--- | :--- |
 | **深度审计与长排障** | 3 分钟强制中断，原始事件流灌满主 `Conversation` | 独立进程组异步后台运行（无超时上限），完成后返回 ≤ 8 KB 精简信封 |
 | **委派代码修改** | 直接改写当前主工作区，回滚成本高 | `--write` 默认在隔离临时 Git Worktree 中执行，审完 Diff 再决定合并或清理 |
@@ -113,13 +113,13 @@ cd antigravity-codex-plugin
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset=".github/assets/architecture-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset=".github/assets/architecture-light.svg">
-    <img src=".github/assets/architecture-light.svg" alt="codex-delegate 系统架构图" width="100%">
+    <img src=".github/assets/architecture-light.svg" alt="antigravity-codex-plugin 系统架构图" width="100%">
   </picture>
 </div>
 
 | 组件 | 路径 | 职责说明 |
 | :--- | :--- | :--- |
-| **插件清单** | `plugin.json` | 注册 `codex-delegate` 插件（`customization://codex-delegate`），声明元数据与推荐提示词。 |
+| **插件清单** | `plugin.json` | 注册 `antigravity-codex-plugin` 插件（`customization://antigravity-codex-plugin`），声明元数据与推荐提示词。 |
 | **极薄路由规则** | `rules/AGENTS.md` | 严格控制在 ≤ 3 非空行（无 YAML 头），将 Codex 任务无缝路由至异步后台插件。 |
 | **异步委派技能与运行器** | `skills/codex-delegate/` | 通过 `scripts/codex_run.py` 管理 `Codex Thread` 生命周期、隔离写操作与代码审查。 |
 | **三方圆桌技能与控制器** | `skills/codex-roundtable/` | 通过 `scripts/roundtable_ctl.py` 维护三桶 `Roundtable Ledger`、独立会话派生与 `Resolution Brief`。 |
@@ -145,7 +145,7 @@ cd antigravity-codex-plugin
 | `cleanup` | Worktree 清理 | 按 `<run_id>` 或 `--all` 安全清理 `<cache_dir>/worktrees/` 下的临时 Git Worktree，不影响主工作区。 |
 
 ```bash
-RUNNER="$HOME/.gemini/config/plugins/codex-delegate/skills/codex-delegate/scripts/codex_run.py"
+RUNNER="$HOME/.gemini/config/plugins/antigravity-codex-plugin/skills/codex-delegate/scripts/codex_run.py"
 
 # 环境就绪预检
 python3 "$RUNNER" status
@@ -190,7 +190,7 @@ python3 "$RUNNER" cleanup --all
 | `resolve` | 生成定稿 `resolution_brief.md`，输出返回父 `Conversation` 的 `conversation://<parent-id>` 链接及 `--fresh` 审查命令。 |
 
 ```bash
-RT_CTL="$HOME/.gemini/config/plugins/codex-delegate/skills/codex-roundtable/scripts/roundtable_ctl.py"
+RT_CTL="$HOME/.gemini/config/plugins/antigravity-codex-plugin/skills/codex-roundtable/scripts/roundtable_ctl.py"
 
 # 原地初始化圆桌台账，或派生独立讨论 Conversation
 python3 "$RT_CTL" init --topic "Worktree 隔离写策略设计"

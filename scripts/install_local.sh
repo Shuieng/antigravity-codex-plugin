@@ -13,7 +13,7 @@ GEMINI_CONFIG_DIR="${GEMINI_CONFIG_DIR:-${HOME}/.gemini/config}"
 CACHE_BASE="${XDG_CACHE_HOME:-${HOME}/.cache}"
 CODEX_DELEGATE_CACHE_DIR="${CODEX_DELEGATE_CACHE_DIR:-${CACHE_BASE}/codex-delegate}"
 
-PLUGIN_NAME="codex-delegate"
+PLUGIN_NAME="antigravity-codex-plugin"
 PLUGIN_DIR="${GEMINI_CONFIG_DIR}/plugins/${PLUGIN_NAME}"
 STANDALONE_SKILL_NAMES=("codex-roundtable" "codex-delegate")
 STANDALONE_SKILL_PATH="${GEMINI_CONFIG_DIR}/skills/codex-roundtable"
@@ -42,7 +42,7 @@ usage() {
   cat <<'EOF'
 Usage: install_local.sh [install|uninstall|status|--help] [--copy|--link] [--json]
 
-Manage local installation of the codex-delegate Antigravity plugin.
+Manage local installation of the antigravity-codex-plugin Antigravity plugin.
 
 Subcommands:
   install     Copy clean runtime plugin assets and back up standalone skills (default)

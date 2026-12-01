@@ -45,7 +45,7 @@ def test_plugin_manifest_conforms_to_public_antigravity_schema() -> None:
     missing = required_present - set(data.keys())
     assert not missing, f"Missing expected manifest fields: {missing}"
 
-    assert data["name"] == "codex-delegate"
+    assert data["name"] == "antigravity-codex-plugin"
     assert isinstance(data["displayName"], str) and data["displayName"].strip()
     assert re.fullmatch(r"\d+\.\d+\.\d+", data["version"])
     assert isinstance(data["description"], str) and data["description"].strip()

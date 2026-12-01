@@ -2,7 +2,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset=".github/assets/hero-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset=".github/assets/hero-light.svg">
-    <img src=".github/assets/hero-light.svg" alt="codex-delegate hero banner" width="100%">
+    <img src=".github/assets/hero-light.svg" alt="antigravity-codex-plugin hero banner" width="100%">
   </picture>
 
   <br><br>
@@ -18,7 +18,7 @@
     <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a>
     &nbsp;&nbsp;|&nbsp;&nbsp;
     <a href="#quick-start">Quick Start</a> ·
-    <a href="#why-codex-delegate">Why</a> ·
+    <a href="#why-antigravity-codex-plugin">Why</a> ·
     <a href="#how-it-works">Workflow</a> ·
     <a href="#architecture">Architecture</a> ·
     <a href="#cli-reference">CLI Reference</a>
@@ -35,13 +35,13 @@ Install directly from GitHub in one command:
 agy plugin install https://github.com/yss-off/antigravity-codex-plugin
 ```
 
-Verify the plugin inside Antigravity at `customization://codex-delegate` and run a one-shot Codex CLI preflight:
+Verify the plugin inside Antigravity at `customization://antigravity-codex-plugin` and run a one-shot Codex CLI preflight:
 
 ```bash
-python3 ~/.gemini/config/plugins/codex-delegate/skills/codex-delegate/scripts/codex_run.py status
+python3 ~/.gemini/config/plugins/antigravity-codex-plugin/skills/codex-delegate/scripts/codex_run.py status
 ```
 
-Then invoke it naturally inside any Antigravity `Conversation`:
+Then invoke its bundled skills (`codex-delegate` & `codex-roundtable`) naturally inside any Antigravity `Conversation`:
 
 | What you want | Example prompt in Antigravity |
 | :--- | :--- |
@@ -55,7 +55,7 @@ Then invoke it naturally inside any Antigravity `Conversation`:
 
 <br>
 
-Use `scripts/install_local.sh` if you prefer copying only clean runtime assets (`plugin.json`, `README.md`, `assets`, `rules`, `skills`, with `__pycache__` stripped) into `~/.gemini/config/plugins/codex-delegate`, automatic backup/restore of pre-existing standalone `codex-roundtable` / `codex-delegate` skills, or symlink-based live development:
+Use `scripts/install_local.sh` if you prefer copying only clean runtime assets (`plugin.json`, `README.md`, `assets`, `rules`, `skills`, with `__pycache__` stripped) into `~/.gemini/config/plugins/antigravity-codex-plugin`, automatic backup/restore of pre-existing standalone `codex-roundtable` / `codex-delegate` skills, or symlink-based live development:
 
 ```bash
 git clone https://github.com/yss-off/antigravity-codex-plugin.git
@@ -75,17 +75,17 @@ cd antigravity-codex-plugin
 ./scripts/install_local.sh uninstall
 ```
 
-*(If installed directly via `agy plugin install`, uninstall with `agy plugin uninstall codex-delegate`. Custom paths are supported via `GEMINI_CONFIG_DIR` and `CODEX_DELEGATE_CACHE_DIR`.)*
+*(If installed directly via `agy plugin install`, uninstall with `agy plugin uninstall antigravity-codex-plugin`. Custom paths are supported via `GEMINI_CONFIG_DIR` and `CODEX_DELEGATE_CACHE_DIR`.)*
 
 </details>
 
 ---
 
-## Why `codex-delegate`?
+## Why `antigravity-codex-plugin`?
 
 Running Codex synchronously through external MCP tools hits a hard **3-minute timeout wall** and leaves multi-agent design discussions vulnerable to prompt anchoring, sycophancy, and self-review bias.
 
-| Bottleneck | Without `codex-delegate` | With `codex-delegate` |
+| Bottleneck | Without this plugin | With `antigravity-codex-plugin` |
 | :--- | :--- | :--- |
 | **Long audits & debugging** | Hard-killed at 3:00; raw streams flood your `Conversation` | Unbounded async process groups (`start_new_session`); compact ≤ 8 KB reactive envelope |
 | **Delegated code edits** | Mutates your active working tree directly | `--write` defaults to an isolated temporary Git worktree; audit diff before applying |
@@ -113,13 +113,13 @@ Running Codex synchronously through external MCP tools hits a hard **3-minute ti
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset=".github/assets/architecture-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset=".github/assets/architecture-light.svg">
-    <img src=".github/assets/architecture-light.svg" alt="codex-delegate system architecture diagram" width="100%">
+    <img src=".github/assets/architecture-light.svg" alt="antigravity-codex-plugin system architecture diagram" width="100%">
   </picture>
 </div>
 
 | Component | Path | Responsibility |
 | :--- | :--- | :--- |
-| **Plugin Manifest** | `plugin.json` | Registers `codex-delegate` (`customization://codex-delegate`), metadata, and starter prompts. |
+| **Plugin Manifest** | `plugin.json` | Registers `antigravity-codex-plugin` (`customization://antigravity-codex-plugin`), metadata, and starter prompts. |
 | **Routing Rule** | `rules/AGENTS.md` | Ultra-thin (≤ 3 non-empty lines, zero frontmatter) rule steering Codex tasks off 3-minute sync MCP. |
 | **Delegation Skill & Runner** | `skills/codex-delegate/` | Async `Codex Thread` lifecycle, isolated worktree writes, and diff reviews via `scripts/codex_run.py`. |
 | **Roundtable Skill & Controller** | `skills/codex-roundtable/` | Three-Bucket `Roundtable Ledger`, session spawning, and `Resolution Brief`s via `scripts/roundtable_ctl.py`. |
@@ -145,7 +145,7 @@ Running Codex synchronously through external MCP tools hits a hard **3-minute ti
 | `cleanup` | Worktree maintenance | Remove delegated temporary Git worktrees cleanly by `<run_id>` or `--all` without touching your primary checkout. |
 
 ```bash
-RUNNER="$HOME/.gemini/config/plugins/codex-delegate/skills/codex-delegate/scripts/codex_run.py"
+RUNNER="$HOME/.gemini/config/plugins/antigravity-codex-plugin/skills/codex-delegate/scripts/codex_run.py"
 
 # Preflight readiness check
 python3 "$RUNNER" status
@@ -190,7 +190,7 @@ python3 "$RUNNER" cleanup --all
 | `resolve` | Lock final decisions into `resolution_brief.md`, emit a clickable `conversation://<parent-id>` return link, and print the `--fresh` review command. |
 
 ```bash
-RT_CTL="$HOME/.gemini/config/plugins/codex-delegate/skills/codex-roundtable/scripts/roundtable_ctl.py"
+RT_CTL="$HOME/.gemini/config/plugins/antigravity-codex-plugin/skills/codex-roundtable/scripts/roundtable_ctl.py"
 
 # Initialize in-place or spawn a dedicated roundtable Conversation
 python3 "$RT_CTL" init --topic "Worktree isolation contract"
