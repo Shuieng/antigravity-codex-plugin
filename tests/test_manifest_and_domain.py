@@ -195,5 +195,72 @@ def test_always_on_routing_rule_has_no_frontmatter_and_fits_three_line_budget() 
     )
 
 
+def test_github_showcase_assets_community_docs_and_ci_matrix_stay_aligned() -> None:
+    import struct
+
+    manifest = json.loads((REPO_ROOT / "plugin.json").read_text(encoding="utf-8"))
+    version = manifest["version"]
+    version_tag = f"v{version}"
+
+    assets_dir = REPO_ROOT / ".github" / "assets"
+    expected_svgs = (
+        "hero-light.svg",
+        "hero-dark.svg",
+        "workflow-light.svg",
+        "workflow-dark.svg",
+        "architecture-light.svg",
+        "architecture-dark.svg",
+        "social-preview.svg",
+    )
+    for svg_name in expected_svgs:
+        svg_path = assets_dir / svg_name
+        assert svg_path.is_file(), f"Missing showcase asset: {svg_name}"
+        raw = svg_path.read_text(encoding="utf-8")
+        root = ET.fromstring(raw)
+        assert root.tag.endswith("svg")
+        assert "03:00 KILLED" not in raw, f"Stale v0.1 timeout copy left in {svg_name}"
+        assert "pytest: 45 passed" not in raw, f"Stale test count left in {svg_name}"
+
+    for versioned_svg in ("hero-light.svg", "hero-dark.svg", "social-preview.svg"):
+        raw = (assets_dir / versioned_svg).read_text(encoding="utf-8")
+        assert version_tag in raw, f"{versioned_svg} must match plugin.json version {version_tag}"
+        assert "plain" in raw.lower() and "complementary" in raw.lower()
+
+    social_png = assets_dir / "social-preview.png"
+    assert social_png.is_file(), "social-preview.png must exist"
+    png_bytes = social_png.read_bytes()
+    assert png_bytes[:8] == b"\x89PNG\r\n\x1a\n"
+    width, height = struct.unpack(">II", png_bytes[16:24])
+    assert (width, height) == (1280, 640)
+
+    community_docs = (
+        REPO_ROOT / "CHANGELOG.md",
+        REPO_ROOT / "CONTRIBUTING.md",
+        REPO_ROOT / "SECURITY.md",
+        REPO_ROOT / ".github" / "PULL_REQUEST_TEMPLATE.md",
+        REPO_ROOT / ".github" / "ISSUE_TEMPLATE" / "config.yml",
+        REPO_ROOT / ".github" / "ISSUE_TEMPLATE" / "bug_report.yml",
+        REPO_ROOT / ".github" / "ISSUE_TEMPLATE" / "feature_request.yml",
+    )
+    for doc in community_docs:
+        assert doc.is_file(), f"Missing community file: {doc.relative_to(REPO_ROOT)}"
+        text = doc.read_text(encoding="utf-8")
+        assert str(Path.home()) not in text
+        assert "/home/" not in text
+        assert "/Users/" not in text
+
+    changelog_text = (REPO_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    assert f"## [{version}]" in changelog_text, f"CHANGELOG.md must document version {version}"
+
+    ci_text = (REPO_ROOT / ".github" / "workflows" / "test.yml").read_text(encoding="utf-8")
+    assert '"3.9"' in ci_text and '"3.12"' in ci_text and '"3.13"' in ci_text
+
+    for readme_name in ("README.md", "README.zh-CN.md"):
+        readme_text = (REPO_ROOT / readme_name).read_text(encoding="utf-8")
+        for link in ("CHANGELOG.md", "CONTRIBUTING.md", "SECURITY.md", "last_message.md"):
+            assert link in readme_text, f"{readme_name} must reference {link}"
+
+
+
 
 

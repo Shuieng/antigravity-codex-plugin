@@ -17,6 +17,7 @@
   <p>
     <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a>
     &nbsp;&nbsp;|&nbsp;&nbsp;
+    <a href="#see-the-difference">Before vs. After</a> ·
     <a href="#quick-start">Quick Start</a> ·
     <a href="#why-antigravity-codex-plugin">Why</a> ·
     <a href="#how-it-works">Workflow</a> ·
@@ -24,6 +25,47 @@
     <a href="#cli-reference">CLI Reference</a>
   </p>
 </div>
+
+---
+
+## See the Difference
+
+Codex is relentless at digging into codebases and spotting subtle edge cases—**but talking to it directly feels like decoding telegraphic shorthand written for another AGI**, while working with a single AI traps you in a polite one-model monologue. `antigravity-codex-plugin` lets Antigravity drive Codex behind the scenes, verify every claim against source code, drop false alarms, and speak back in plain human language.
+
+<table>
+<tr>
+<th width="50%">Without Plugin — Raw Codex Output</th>
+<th width="50%">With <code>antigravity-codex-plugin</code> — Mediated Pairing</th>
+</tr>
+<tr>
+<td valign="top">
+
+```text
+is_meta_run_active: pid!=None short-circuits
+runner_pid check post-child exit -> false
+stale_running window; parse_events_jsonl
+events_fallback w/o turn.completed bypasses
+partial_output gate; also consider refactoring
+arg parser in L420 for cleaner dispatch.
+```
+
+- Dense shorthand you have to decode line by line
+- Real P1 bugs mixed with unverified style nitpicks
+- You manually paste repo context & guardrails every turn
+
+</td>
+<td valign="top">
+
+**Bottom line:** Found **2 real reliability bugs** (verified in source; dropped 1 stylistic nitpick):
+
+1. **Brief false "stale" window:** Right after the child process exits, the status check skipped verifying the live wrapper PID, so a run that was still saving its final report could briefly look crashed.
+2. **Truncated fallback logs marked complete:** If `events.jsonl` fallback lacked a `turn.completed` event, a cut-off output slipped past the `partial=true` warning.
+
+*Full Codex transcript preserved in `last_message.md`.*
+
+</td>
+</tr>
+</table>
 
 ---
 
@@ -41,14 +83,14 @@ Verify the plugin inside Antigravity at `customization://antigravity-codex-plugi
 python3 ~/.gemini/config/plugins/antigravity-codex-plugin/skills/codex-delegate/scripts/codex_run.py status
 ```
 
-Then just talk naturally inside any Antigravity `Conversation`—the host assistant enriches your intent, drives Codex in the background, verifies findings, and speaks back in plain language:
+Then just talk naturally in any Antigravity `Conversation`—pick the collaboration mode that fits your moment:
 
-| What you want | Example prompt in Antigravity |
-| :--- | :--- |
-| **Lightweight second opinion** | *"This retry bug keeps coming back—bring in a fresh pair of eyes, trace the root cause, and explain it clearly."* |
-| **Safe isolated code edits** | *"Refactor the scheduler loop in an isolated Git worktree, verify the diff, and walk me through the changes."* |
-| **Three-way roundtable** | *"We need to decide between these two caching architectures—let's run a blind roundtable with Codex to surface real trade-offs."* |
-| **Unbiased post-edit review** | *"Audit my uncommitted changes against the settled plan in a fresh thread, filter out nitpicks, and flag must-fix risks."* |
+| Collaboration Mode | When to reach for it | Example prompt in Antigravity |
+| :--- | :--- | :--- |
+| **Lightweight 2nd Opinion**<br>`codex-delegate` | Stubborn bugs, risky assumptions, or quick sanity checks | *"This retry bug keeps coming back—bring in a fresh pair of eyes, trace the root cause, and explain it clearly."* |
+| **Safe Worktree Coding**<br>`codex-delegate --write` | Delegated refactors without touching your active branch | *"Refactor the scheduler loop in an isolated Git worktree, verify the diff, and walk me through the changes."* |
+| **Blind 3-Way Roundtable**<br>`codex-roundtable` | High-stakes architecture, design, or trade-off decisions | *"We need to decide between these two caching architectures—let's run a blind roundtable with Codex to surface real trade-offs."* |
+| **Fresh Unbiased Audit**<br>`adversarial-review --fresh` | Post-edit diff verification against a settled plan | *"Audit my uncommitted changes against the settled plan in a fresh thread, filter out nitpicks, and flag must-fix risks."* |
 
 <details>
 <summary><b>Alternative: Clean runtime copy, developer <code>--link</code> mode, &amp; rollback (<code>install_local.sh</code>)</b></summary>
@@ -83,7 +125,7 @@ cd antigravity-codex-plugin
 
 ## Why `antigravity-codex-plugin`?
 
-Codex is remarkably strong at digging through code and finding subtle edge cases, **but talking to it directly often feels like decoding telegraphic shorthand written for another AGI**—while relying on a single AI assistant leaves you trapped in a **one-AI monologue** prone to blind spots and polite agreement. `antigravity-codex-plugin` pairs two **complementary models** (Antigravity's communicative, big-picture host assistant × Codex's relentless, detail-obsessed engine) for genuine **1 + 1 > 2** collaboration, backed by a rock-solid zero-dependency execution foundation.
+`antigravity-codex-plugin` pairs two **complementary models**—Antigravity's communicative, big-picture host assistant × Codex's relentless, detail-obsessed engine—for genuine **1 + 1 > 2** collaboration, backed by a zero-dependency execution foundation.
 
 | Core Pain Point | Solo AI / Raw Codex / Sync MCP | With `antigravity-codex-plugin` |
 | :--- | :--- | :--- |
@@ -120,8 +162,8 @@ Codex is remarkably strong at digging through code and finding subtle edge cases
 | :--- | :--- | :--- |
 | **Plugin Manifest** | `plugin.json` | Registers `antigravity-codex-plugin` (`customization://antigravity-codex-plugin`), metadata, and starter prompts. |
 | **Routing Rule** | `rules/AGENTS.md` | Ultra-thin (≤ 3 non-empty lines, zero frontmatter) router for explicit delegation, proactive second-opinion checks, and roundtables off sync MCP. |
-| **Delegation Skill & Runner** | `skills/codex-delegate/` | Async `Codex Thread` lifecycle, isolated worktree writes, and diff reviews via `scripts/codex_run.py`. |
-| **Roundtable Skill & Controller** | `skills/codex-roundtable/` | Three-Bucket `Roundtable Ledger`, session spawning, and `Resolution Brief`s via `scripts/roundtable_ctl.py`. |
+| **Delegation Skill & Runner** | `skills/codex-delegate/` | Foreground enrichment/verification, async `Codex Thread` lifecycle, live `runs` progress, isolated worktree writes, and diff reviews via `scripts/codex_run.py`. |
+| **Roundtable Skill & Controller** | `skills/codex-roundtable/` | Tiered blind investigation, bilingual Three-Bucket `Roundtable Ledger`, session spawning, and `Resolution Brief`s via `scripts/roundtable_ctl.py`. |
 
 ---
 
@@ -147,8 +189,9 @@ Codex is remarkably strong at digging through code and finding subtle edge cases
 ```bash
 RUNNER="$HOME/.gemini/config/plugins/antigravity-codex-plugin/skills/codex-delegate/scripts/codex_run.py"
 
-# Preflight readiness check
+# Preflight readiness check & active run inspection
 python3 "$RUNNER" status
+python3 "$RUNNER" runs --active
 
 # Deep read-only architectural audit (unbounded background duration)
 python3 "$RUNNER" start --cwd . --reasoning-effort xhigh --prompt-file brief.md
@@ -182,9 +225,9 @@ python3 "$RUNNER" cleanup --all
 
 | Subcommand | Purpose |
 | :--- | :--- |
-| `init` | Initialize a new Three-Bucket `Roundtable Ledger` (`ledger.json` + `ledger.md`) for in-place deliberation. |
+| `init` | Initialize a new Three-Bucket `Roundtable Ledger` (`ledger.json` + `ledger.md`) for in-place deliberation (`--lang auto\|en\|zh`). |
 | `show` | Recover compact `Roundtable Ledger` state in one call (supports conversation-ID aliases across `/btw` promotions and `/compact`). |
-| `update` | Record `Codex Thread` IDs, real context occupancy (`--context-tokens`/`--context-window`) or net input tokens (`--add-net-input-tokens`), and Three-Bucket updates. |
+| `update` | Record `Codex Thread` IDs, real context occupancy (`--context-tokens`/`--context-window`) or net input tokens (`--add-net-input-tokens`), and Three-Bucket updates (keyed `D1:`/`H1:` upsert). |
 | `rotate-check` | Evaluate whether a major topic shift, ≥ 70% context utilization, or ≥ 1,000,000 net input tokens warrants rotating to a `--fresh` `Codex Thread`. |
 | `spawn` | Emit `handoff_brief.md` and create a dedicated roundtable `Conversation` via `ConversationService` (falling back to a copy-paste prompt if offline). |
 | `reopen` | Reopen a resolved `Roundtable Ledger` back to `active` when decisions or scope are amended before implementation. |
@@ -202,7 +245,7 @@ python3 "$RT_CTL" update --roundtable-id <id> --codex-thread-id <tid> --incremen
 python3 "$RT_CTL" rotate-check --roundtable-id <id>
 
 # Conclude deliberation into a settled Resolution Brief
-python3 "$RT_CTL" resolve --roundtable-id <id> --decision "Default --write to isolated Git worktrees" --verify "python3 -m pytest -v"
+python3 "$RT_CTL" resolve --roundtable-id <id> --decision "D1: Default --write to isolated Git worktrees" --verify "python3 -m pytest -v"
 ```
 
 </details>
@@ -214,7 +257,7 @@ python3 "$RT_CTL" resolve --roundtable-id <id> --decision "Default --write to is
 
 **Prerequisites**
 - **OpenAI Codex CLI** (`@openai/codex`) installed and authenticated (`codex --version`). Resolved strictly in order: `$CODEX_BIN` → `~/.local/bin/codex` (preserving local proxy wrappers such as `clash-proxy.env`) → newest NVM `@openai/codex` binary → system `PATH`.
-- **Python 3.9+** (standard library only — zero third-party `pip` runtime dependencies).
+- **Python 3.9+** (standard library only — zero third-party `pip` runtime dependencies, verified across Python 3.9–3.13 in CI).
 - **Git** (for diff review and isolated `--write` worktrees).
 
 **Safety Guardrails**
@@ -228,9 +271,10 @@ python3 "$RT_CTL" resolve --roundtable-id <id> --decision "Default --write to is
 
 ---
 
-## Documentation, Tests & License
+## Documentation, Community & License
 
 - **Domain Glossary**: [GLOSSARY.md](GLOSSARY.md) — canonical definitions for `Conversation`, `Codex Thread`, `Neutral Brief`, `Backstage Cross-Check`, `Roundtable Ledger`, and `Resolution Brief`.
 - **Architecture Decision Records**: [docs/adr/](docs/adr/) — [ADR 0001](docs/adr/0001-cli-companion-over-sync-mcp.md) (CLI companion over sync MCP), [ADR 0002](docs/adr/0002-evidence-gated-roundtable-and-fresh-review.md) (evidence-gated cross-check & `--fresh` review), & [ADR 0003](docs/adr/0003-pair-complementary-models-with-foreground-human-mediation.md) (complementary dual-model pairing & foreground plain-language mediation).
-- **Automated Test Suite**: run `python3 -m pytest -v` (52 tests covering manifest invariants, async runner & `runs` progress/partial-output guards, bilingual roundtable controller with keyed decision upsert, tiered investigation & plain-language mediation contracts, and isolated `$HOME` installer/rollback flows).
+- **Release History & Community**: [CHANGELOG.md](CHANGELOG.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md)
+- **Automated Test Suite**: run `python3 -m pytest -v` (verified across Python 3.9, 3.11, 3.12, and 3.13 in GitHub Actions).
 - **License**: [MIT](LICENSE) © 2026 Shuieng

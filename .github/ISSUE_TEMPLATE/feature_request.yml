@@ -1,0 +1,28 @@
+name: Feature Request
+description: Propose a workflow improvement, new flag, or dual-model capability
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What pain point does this solve?
+      description: Explain the friction you hit in daily Antigravity × Codex workflows.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Describe the ideal user experience, CLI flag, or skill rule.
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: constraints
+    attributes:
+      label: Design alignment check
+      options:
+        - label: Can be implemented with Python 3.9+ standard library only (zero third-party pip runtime dependencies)
+        - label: Preserves default read-only sandboxing and isolated --write worktrees
