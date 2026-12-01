@@ -253,7 +253,8 @@ def test_github_showcase_assets_community_docs_and_ci_matrix_stay_aligned() -> N
     assert f"## [{version}]" in changelog_text, f"CHANGELOG.md must document version {version}"
 
     ci_text = (REPO_ROOT / ".github" / "workflows" / "test.yml").read_text(encoding="utf-8")
-    assert '"3.9"' in ci_text and '"3.12"' in ci_text and '"3.13"' in ci_text
+    for py_ver in ('"3.9"', '"3.11"', '"3.12"', '"3.13"'):
+        assert py_ver in ci_text, f"CI workflow must test Python {py_ver}"
 
     for readme_name in ("README.md", "README.zh-CN.md"):
         readme_text = (REPO_ROOT / readme_name).read_text(encoding="utf-8")
