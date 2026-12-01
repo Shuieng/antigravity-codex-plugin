@@ -146,9 +146,11 @@ def test_adrs_record_cli_companion_and_roundtable_invariants() -> None:
     adr_dir = REPO_ROOT / "docs" / "adr"
     adr_0001 = adr_dir / "0001-cli-companion-over-sync-mcp.md"
     adr_0002 = adr_dir / "0002-evidence-gated-roundtable-and-fresh-review.md"
+    adr_0003 = adr_dir / "0003-pair-complementary-models-with-foreground-human-mediation.md"
 
     assert adr_0001.is_file(), "ADR 0001 must exist"
     assert adr_0002.is_file(), "ADR 0002 must exist"
+    assert adr_0003.is_file(), "ADR 0003 must exist"
 
     text_1 = adr_0001.read_text(encoding="utf-8").strip()
     assert text_1.startswith("# ")
@@ -164,6 +166,13 @@ def test_adrs_record_cli_companion_and_roundtable_invariants() -> None:
     assert "--fresh" in text_2
     non_empty_2 = [ln for ln in text_2.splitlines() if ln.strip()]
     assert 2 <= len(non_empty_2) <= 20, "ADR 0002 must stay concise"
+
+    text_3 = adr_0003.read_text(encoding="utf-8").strip()
+    assert text_3.startswith("# ")
+    assert "Conversation" in text_3 and "Codex Thread" in text_3
+    assert "plain-language" in text_3.lower()
+    non_empty_3 = [ln for ln in text_3.splitlines() if ln.strip()]
+    assert 2 <= len(non_empty_3) <= 20, "ADR 0003 must stay concise"
 
 
 def test_always_on_routing_rule_has_no_frontmatter_and_fits_three_line_budget() -> None:
@@ -181,6 +190,9 @@ def test_always_on_routing_rule_has_no_frontmatter_and_fits_three_line_budget() 
     assert "codex-delegate" in raw
     assert "codex-roundtable" in raw
     assert "MCP" in raw
+    assert "second-opinion" in raw.lower() or "stubborn" in raw.lower(), (
+        "rules/AGENTS.md must route proactive lightweight second-opinion checks rather than waiting only for explicit 'Codex' mentions"
+    )
 
 
 

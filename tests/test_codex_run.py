@@ -271,7 +271,18 @@ if body_file:
 
 if exit_code != 0:
     err_text = os.environ.get("FAKE_CODEX_ERROR_EVENT", "Simulated upstream failure")
+    mid_msg = os.environ.get("FAKE_CODEX_EVENTS_MESSAGE", "")
     print(json.dumps({{"type": "thread.started", "thread_id": thread_id}}), flush=True)
+    if mid_msg:
+        print(
+            json.dumps(
+                {{
+                    "type": "item.completed",
+                    "item": {{"id": "item_mid", "type": "agent_message", "text": mid_msg}},
+                }}
+            ),
+            flush=True,
+        )
     print(json.dumps({{"type": "turn.failed", "error": {{"message": err_text}}}}), flush=True)
     sys.exit(exit_code)
 
@@ -288,15 +299,16 @@ print(
     ),
     flush=True,
 )
-print(
-    json.dumps(
-        {{
-            "type": "turn.completed",
-            "usage": {{"input_tokens": 1240, "cached_input_tokens": 800, "output_tokens": 95}},
-        }}
-    ),
-    flush=True,
-)
+if os.environ.get("FAKE_CODEX_SKIP_TURN_COMPLETED") != "1":
+    print(
+        json.dumps(
+            {{
+                "type": "turn.completed",
+                "usage": {{"input_tokens": 1240, "cached_input_tokens": 800, "output_tokens": 95}},
+            }}
+        ),
+        flush=True,
+    )
 sys.exit(0)
 """
     return write_executable(bin_path, script)
@@ -1579,9 +1591,24 @@ def test_delegate_skill_md_and_runner_stdlib_contract() -> None:
     for banned in ("Codex session", "MCP session", "chat window", "host session"):
         assert banned.lower() not in body.lower(), f"Avoid non-canonical glossary synonym {banned!r}"
 
-    # All 8 subcommands documented
-    for subcmd in ("status", "start", "reply", "fork", "review", "adversarial-review", "cancel", "cleanup"):
+    # All 9 subcommands documented (including live `runs` progress probe)
+    for subcmd in ("status", "runs", "start", "reply", "fork", "review", "adversarial-review", "cancel", "cleanup"):
         assert subcmd in body, f"SKILL.md must document `{subcmd}` subcommand"
+
+    # ADR-0003 foreground mediation contract: downward context enrichment, partial-output guard,
+    # source verification/noise filtering, and plain-language causal synthesis
+    assert "partial=true" in body or "partial_output" in body, (
+        "codex-delegate SKILL.md must guard against treating partial/unfinished outputs as final verdicts"
+    )
+    assert "second-opinion" in raw.lower() or "stubborn" in raw.lower(), (
+        "codex-delegate SKILL.md must support lightweight second-opinion delegation without full roundtable ceremony"
+    )
+    assert "acceptance criteria" in body.lower() or "guardrail" in body.lower() or "boundaries" in body.lower(), (
+        "codex-delegate SKILL.md must require foreground context enrichment before launching Codex"
+    )
+    assert "false positive" in body.lower() or "filter" in body.lower(), (
+        "codex-delegate SKILL.md must instruct foreground verification and noise filtering before replying to the user"
+    )
 
     # Language rule, dynamic model/effort selection, async execution, and worktree diff-audit workflow
     assert "language" in body.lower()
@@ -2393,6 +2420,188 @@ def test_fresh_memory_isolation_untracked_adversarial_review_and_security_harden
         assert final_race_meta["status"] == "succeeded"
     finally:
         finisher.wait(timeout=5)
+
+
+def test_runs_progress_probe_partial_output_markers_and_adversarial_review_language_contract(
+    tmp_path: Path,
+) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    fake_codex = make_fake_codex(home / ".local" / "bin" / "codex")
+    cache_dir = tmp_path / "cache"
+    capture_file = tmp_path / "capture.json"
+    repo_dir = init_git_repo(tmp_path / "repo")
+
+    env = {
+        "HOME": str(home),
+        "PATH": f"{fake_codex.parent}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+        "CODEX_DELEGATE_CACHE_DIR": str(cache_dir),
+        "FAKE_CODEX_CAPTURE": str(capture_file),
+    }
+
+    # 1. Normal succeeded run: stderr emits immediate startup locator; meta records output_source & partial_output=False
+    r_ok = run_cli(["start", "--cwd", str(repo_dir)], env=env, input_text="Inspect cleanly.")
+    assert r_ok.returncode == 0, r_ok.stderr
+    ok_rid = extract_run_id(r_ok.stdout)
+    assert f"run_id={ok_rid}" in r_ok.stderr and "meta=" in r_ok.stderr
+    assert "partial=true" not in r_ok.stdout
+    ok_meta = json.loads((cache_dir / "runs" / ok_rid / "meta.json").read_text(encoding="utf-8"))
+    assert ok_meta["output_source"] == "final_file"
+    assert ok_meta["partial_output"] is False
+
+    # 2. Failed run with intermediate agent message but no final -o file:
+    #    must set output_source='events_fallback', partial_output=True, and flag PARTIAL in envelope
+    env_fail = {
+        **env,
+        "FAKE_CODEX_SKIP_OUTPUT_FILE": "1",
+        "FAKE_CODEX_EXIT_CODE": "1",
+        "FAKE_CODEX_EVENTS_MESSAGE": "Still scanning src/app.py before crash...",
+    }
+    r_fail = run_cli(["start", "--cwd", str(repo_dir)], env=env_fail, input_text="Will crash mid-run.")
+    assert r_fail.returncode == 1
+    fail_rid = extract_run_id(r_fail.stdout)
+    assert "partial=true" in r_fail.stdout
+    assert "PARTIAL / UNFINISHED OUTPUT" in r_fail.stdout
+    assert "Still scanning src/app.py before crash..." in r_fail.stdout
+    fail_meta = json.loads((cache_dir / "runs" / fail_rid / "meta.json").read_text(encoding="utf-8"))
+    assert fail_meta["output_source"] == "events_fallback"
+    assert fail_meta["partial_output"] is True
+
+    # 3. `runs` subcommand lists recent runs, inspects a specific run_id, and flags live vs stale running state
+    #    Create a fake stale running entry with a dead PID to verify is_active=False
+    stale_rid = "20261130T000001Z-start-stale001"
+    stale_dir = cache_dir / "runs" / stale_rid
+    stale_dir.mkdir(parents=True, exist_ok=True)
+    (stale_dir / "meta.json").write_text(
+        json.dumps(
+            {
+                "run_id": stale_rid,
+                "subcommand": "start",
+                "status": "running",
+                "started_at": "2026-11-30T00:00:01Z",
+                "pid": 99999999,
+                "pid_start_id": "proc_starttime:0",
+                "runner_pid": 99999998,
+                "runner_start_id": "proc_starttime:0",
+                "progress": {"completed_commands": 3, "agent_messages": 1, "last_event_at": "2026-11-30T00:00:10Z"},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    r_list = run_cli(["runs", "--json"], env=env)
+    assert r_list.returncode == 0, r_list.stderr
+    runs_payload = json.loads(r_list.stdout)
+    by_id = {item["run_id"]: item for item in runs_payload["runs"]}
+    assert ok_rid in by_id and fail_rid in by_id and stale_rid in by_id
+    assert by_id[ok_rid]["partial_output"] is False
+    assert by_id[fail_rid]["partial_output"] is True
+    assert by_id[stale_rid]["is_active"] is False
+
+    r_active = run_cli(["runs", "--active", "--json"], env=env)
+    assert r_active.returncode == 0, r_active.stderr
+    assert json.loads(r_active.stdout)["runs"] == []
+
+    r_single = run_cli(["runs", ok_rid, "--json"], env=env)
+    assert r_single.returncode == 0, r_single.stderr
+    single_data = json.loads(r_single.stdout)
+    assert single_data["run"]["run_id"] == ok_rid
+
+    # 4. `adversarial-review` embeds <execution_rules> with auto-detected Chinese language, anti-recursion, and gap disclosure
+    zh_spec = tmp_path / "resolution_zh.md"
+    zh_spec.write_text("# 决议简报\n\n- D1: 保持零依赖架构\n", encoding="utf-8")
+    r_adv_zh = run_cli(
+        ["adversarial-review", "--cwd", str(repo_dir), "--spec", str(zh_spec), "--commit", "HEAD"],
+        env=env,
+    )
+    assert r_adv_zh.returncode == 0, r_adv_zh.stderr
+    captured = json.loads(capture_file.read_text(encoding="utf-8"))
+    stdin_xml = captured["stdin"]
+    assert "<execution_rules>" in stdin_xml
+    assert "Chinese" in stdin_xml
+    assert "`agy`" in stdin_xml
+    assert "gap" in stdin_xml.lower()
+
+    # Explicit --lang en overrides even if spec has CJK
+    r_adv_en = run_cli(
+        ["adversarial-review", "--cwd", str(repo_dir), "--spec", str(zh_spec), "--lang", "en", "--commit", "HEAD"],
+        env=env,
+    )
+    assert r_adv_en.returncode == 0, r_adv_en.stderr
+    captured_en = json.loads(capture_file.read_text(encoding="utf-8"))
+    assert "Write the entire review in English" in captured_en["stdin"]
+
+    # 5. Closed/broken stderr pipe during startup locator must NOT crash or leak the spawned Codex process
+    r_fd, w_fd = os.pipe()
+    os.close(r_fd)  # Immediately break the pipe so writing to w_fd raises BrokenPipeError
+    try:
+        proc_broken_err = subprocess.run(
+            [sys.executable, str(SCRIPT_PATH), "start", "--cwd", str(repo_dir)],
+            input="Verify broken stderr resilience.",
+            stdout=subprocess.PIPE,
+            stderr=w_fd,
+            text=True,
+            env=env,
+            timeout=15,
+            check=False,
+        )
+    finally:
+        os.close(w_fd)
+    assert proc_broken_err.returncode == 0
+    broken_rid = extract_run_id(proc_broken_err.stdout)
+    broken_meta = json.loads((cache_dir / "runs" / broken_rid / "meta.json").read_text(encoding="utf-8"))
+    assert broken_meta["status"] == "succeeded"
+
+    # 6. Exit code 0 with events_fallback but NO turn.completed and NO -o file must be conservatively flagged partial_output=True
+    env_incomplete_zero = {
+        **env,
+        "FAKE_CODEX_SKIP_OUT_FILE": "1",
+        "FAKE_CODEX_SKIP_TURN_COMPLETED": "1",
+        "FAKE_CODEX_RESPONSE": "Still checking caller sites...",
+    }
+    r_inc0 = run_cli(["start", "--cwd", str(repo_dir)], env=env_incomplete_zero, input_text="Exit 0 without completion.")
+    assert r_inc0.returncode == 0, r_inc0.stderr
+    inc0_rid = extract_run_id(r_inc0.stdout)
+    assert "partial=true" in r_inc0.stdout
+    assert "PARTIAL / UNFINISHED OUTPUT" in r_inc0.stdout
+    inc0_meta = json.loads((cache_dir / "runs" / inc0_rid / "meta.json").read_text(encoding="utf-8"))
+    assert inc0_meta["output_source"] == "events_fallback"
+    assert inc0_meta["partial_output"] is True
+
+    # 7. Finalizing runner (child pid already exited, identity-verified runner_pid still alive) stays is_active=True in `runs`
+    import importlib.util
+
+    spec_mod = importlib.util.spec_from_file_location("codex_run_active_mod", str(SCRIPT_PATH))
+    assert spec_mod and spec_mod.loader
+    mod = importlib.util.module_from_spec(spec_mod)
+    spec_mod.loader.exec_module(mod)
+
+    fin_rid = "20261201T120000Z-start-finaliz1"
+    fin_dir = cache_dir / "runs" / fin_rid
+    fin_dir.mkdir(parents=True, exist_ok=True)
+    (fin_dir / "meta.json").write_text(
+        json.dumps(
+            {
+                "run_id": fin_rid,
+                "subcommand": "start",
+                "status": "running",
+                "started_at": "2026-12-01T12:00:00Z",
+                "pid": 99999999,
+                "pid_start_id": "proc_starttime:0",
+                "runner_pid": os.getpid(),
+                "runner_start_id": mod.get_process_start_id(os.getpid()),
+                "progress": {"completed_commands": 5, "agent_messages": 1, "last_event_at": "2026-12-01T12:00:10Z"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    r_fin_active = run_cli(["runs", "--active", "--json"], env=env)
+    assert r_fin_active.returncode == 0, r_fin_active.stderr
+    fin_active_ids = [item["run_id"] for item in json.loads(r_fin_active.stdout)["runs"]]
+    assert fin_rid in fin_active_ids
+    fin_item = next(item for item in json.loads(r_fin_active.stdout)["runs"] if item["run_id"] == fin_rid)
+    assert fin_item["status"] == "running" and fin_item["is_active"] is True and fin_item["elapsed_seconds"] is not None
+
 
 
 

@@ -1356,8 +1356,8 @@ def test_brief_templates_and_skills_enforce_anti_recursion_and_plain_language_sy
     )
     assert rot_res.returncode == 0, rot_res.stderr
     seed_summary = json.loads(rot_res.stdout)["seed_summary"]
-    assert re.search(r"do not invoke.*`agy`", seed_summary, flags=re.IGNORECASE)
-    assert "complete, natural sentences" in seed_summary.lower()
+    assert re.search(r"严禁调用.*`agy`", seed_summary)
+    assert "人话" in seed_summary and "file:line" in seed_summary
 
     sp_res = run_ctl(
         "--cache-dir",
@@ -1374,8 +1374,39 @@ def test_brief_templates_and_skills_enforce_anti_recursion_and_plain_language_sy
     handoff_md = (
         cache_dir / "roundtables" / "rt-human-prose-spawn" / "handoff_brief.md"
     ).read_text(encoding="utf-8")
-    assert re.search(r"do not invoke.*`agy`", handoff_md, flags=re.IGNORECASE)
-    assert "plain-language" in handoff_md.lower() or "plain language" in handoff_md.lower()
+    assert re.search(r"严禁调用.*`agy`", handoff_md)
+    assert "人话" in handoff_md
+
+    # English topic renders matching English templates with anti-recursion and plain-language synthesis
+    sp_en = run_ctl(
+        "--cache-dir",
+        str(cache_dir),
+        "spawn",
+        "--roundtable-id",
+        "rt-en-prose-spawn",
+        "--topic",
+        "Cache eviction trade-offs",
+        "--question",
+        "Compare age TTL vs count LRU",
+    )
+    assert sp_en.returncode == 0, sp_en.stderr
+    handoff_en = (
+        cache_dir / "roundtables" / "rt-en-prose-spawn" / "handoff_brief.md"
+    ).read_text(encoding="utf-8")
+    assert re.search(r"do not invoke.*`agy`", handoff_en, flags=re.IGNORECASE)
+    assert "plain-language" in handoff_en.lower() or "plain language" in handoff_en.lower()
+    rot_en = run_ctl(
+        "--cache-dir",
+        str(cache_dir),
+        "rotate-check",
+        "--roundtable-id",
+        "rt-en-prose-spawn",
+        "--json",
+    )
+    assert rot_en.returncode == 0, rot_en.stderr
+    seed_en = json.loads(rot_en.stdout)["seed_summary"]
+    assert re.search(r"do not invoke.*`agy`", seed_en, flags=re.IGNORECASE)
+    assert "file:line" in seed_en
 
     rt_skill = SKILL_MD_PATH.read_text(encoding="utf-8")
     assert "verbatim" not in rt_skill.lower(), (
@@ -1451,6 +1482,141 @@ def test_roundtable_protocol_scales_investigation_with_bounded_subtracks_and_gap
     ).read_text(encoding="utf-8")
     assert re.search(r"2(?:–|-|\s+to\s+)3\s+non-overlapping\s+sub-questions", handoff_md, flags=re.IGNORECASE)
     assert re.search(r"gap[- ]fill", handoff_md, flags=re.IGNORECASE)
+
+
+def test_roundtable_ctl_upserts_keyed_decisions_preserves_claims_boundaries_and_renders_zh_templates(
+    tmp_path: Path,
+) -> None:
+    cache_dir = tmp_path / "cache"
+
+    # 1. Spawn a Chinese roundtable with explicit question, scope guardrails, and evidence:
+    #    language auto-detects as 'zh', rendering clean Chinese templates while preserving runnable CLI commands
+    sp_res = run_ctl(
+        "--cache-dir",
+        str(cache_dir),
+        "spawn",
+        "--roundtable-id",
+        "rt-zh-audit",
+        "--topic",
+        "第 3.1 节架构精简",
+        "--question",
+        "第 3.1 节应该拆三级小节还是平铺四段？",
+        "--evidence",
+        "docs/spec.md:120-147",
+        "--scope",
+        "严格只读，绝不打开 test.h5",
+    )
+    assert sp_res.returncode == 0, sp_res.stderr
+
+    rt_dir = cache_dir / "roundtables" / "rt-zh-audit"
+    ledger_init = json.loads((rt_dir / "ledger.json").read_text(encoding="utf-8"))
+    assert ledger_init["language"] == "zh"
+    assert ledger_init["core_question"] == "第 3.1 节应该拆三级小节还是平铺四段？"
+    assert "严格只读，绝不打开 test.h5" in ledger_init["scope_guardrails"]
+
+    handoff_md = (rt_dir / "handoff_brief.md").read_text(encoding="utf-8")
+    assert "## 核心问题与背景" in handoff_md
+    assert "## 范围与只读护栏" in handoff_md
+    assert "严格只读，绝不打开 test.h5" in handoff_md
+    assert "`agy`" in handoff_md
+
+    # 2. Keyed-prefix upsert: revising bare D1 or provenance-tagged `[Grounded: ...] D1:` replaces old entries
+    up1 = run_ctl(
+        "--cache-dir",
+        str(cache_dir),
+        "update",
+        "--roundtable-id",
+        "rt-zh-audit",
+        "--add-claim",
+        "H1: 平铺四段在单臂测试下可减少 30% 冗余字数",
+        "--add-decision",
+        "[Grounded: old.py:1] D1: 平铺为 3 个自然段",
+        "--add-decision",
+        "D2: 取消原表 3-1",
+        "--add-guardrail",
+        "G1: 绝不打开 test.h5",
+        "--add-scope",
+        "G1: 仅修改 docs/spec.md",
+        "--add-verify",
+        "pytest -v 全部通过",
+    )
+    assert up1.returncode == 0, up1.stderr
+
+    up2 = run_ctl(
+        "--cache-dir",
+        str(cache_dir),
+        "update",
+        "--roundtable-id",
+        "rt-zh-audit",
+        "--add-decision",
+        "[Grounded: new.py:2] D1: 平铺为 4 个自然段并配 2 幅静态图",
+    )
+    assert up2.returncode == 0, up2.stderr
+
+    ledger_mid = json.loads((rt_dir / "ledger.json").read_text(encoding="utf-8"))
+    assert ledger_mid["locked_decisions"] == [
+        "[Grounded: new.py:2] D1: 平铺为 4 个自然段并配 2 幅静态图",
+        "D2: 取消原表 3-1",
+    ], f"Keyed decision D1 with provenance tag must be upserted in place, got {ledger_mid['locked_decisions']}"
+
+    ledger_md = (rt_dir / "ledger.md").read_text(encoding="utf-8")
+    assert "## 1. 已核实事实" in ledger_md
+    assert "## 2. 可证伪技术判断" in ledger_md
+
+    # Default `show` recovery path exposes core_question, scope_guardrails, affected_scope, and verification_criteria
+    show_zh = run_ctl("--cache-dir", str(cache_dir), "show", "--roundtable-id", "rt-zh-audit")
+    assert show_zh.returncode == 0, show_zh.stderr
+    assert "第 3.1 节应该拆三级小节还是平铺四段？" in show_zh.stdout
+    assert "G1: 绝不打开 test.h5" in show_zh.stdout
+    assert "G1: 仅修改 docs/spec.md" in show_zh.stdout
+    assert "pytest -v 全部通过" in show_zh.stdout
+
+    # 3. rotate-check seed_summary preserves core_question, scope_guardrails & affected_scope separately (no G1 collision!)
+    rot_res = run_ctl(
+        "--cache-dir",
+        str(cache_dir),
+        "rotate-check",
+        "--roundtable-id",
+        "rt-zh-audit",
+        "--json",
+    )
+    assert rot_res.returncode == 0, rot_res.stderr
+    seed_summary = json.loads(rot_res.stdout)["seed_summary"]
+    assert "第 3.1 节应该拆三级小节还是平铺四段？" in seed_summary
+    assert "G1: 绝不打开 test.h5" in seed_summary
+    assert "G1: 仅修改 docs/spec.md" in seed_summary
+    assert "pytest -v 全部通过" in seed_summary
+    assert "`agy`" in seed_summary
+
+    # 4. resolve preserves scope_guardrails in Resolution Brief, upserts D1 cleanly, and never misclassifies H1 as rejected
+    res_resolve = run_ctl(
+        "--cache-dir",
+        str(cache_dir),
+        "resolve",
+        "--roundtable-id",
+        "rt-zh-audit",
+        "--decision",
+        "D1: 最终定稿为 4 段正文 + 2 幅静态图",
+    )
+    assert res_resolve.returncode == 0, res_resolve.stderr
+    brief_md = (rt_dir / "resolution_brief.md").read_text(encoding="utf-8")
+    assert brief_md.count("D1:") == 1
+    assert "D1: 最终定稿为 4 段正文 + 2 幅静态图" in brief_md
+    assert "平铺为 3 个自然段" not in brief_md
+    assert "## 范围与硬性约束" in brief_md
+    assert "G1: 绝不打开 test.h5" in brief_md
+    assert "## 已否决方案与依据" in brief_md
+    # H1 is a technical claim/hypothesis in its own top-level ## section, NEVER inside ## 已否决方案与依据
+    h2_sections = {
+        sec.splitlines()[0].strip(): sec
+        for sec in re.split(r"(?m)^## ", brief_md)[1:]
+        if sec.strip()
+    }
+    assert "已否决方案与依据" in h2_sections
+    assert "已评估或待核验的技术判断" in h2_sections
+    assert "H1:" not in h2_sections["已否决方案与依据"]
+    assert "H1: 平铺四段在单臂测试下可减少 30% 冗余字数" in h2_sections["已评估或待核验的技术判断"]
+
 
 
 

@@ -29,10 +29,24 @@ import uuid
 from xml.sax.saxutils import escape as xml_escape, quoteattr as xml_quoteattr
 
 ANSI_ESCAPE_RE = re.compile(r"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
+CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 DEFAULT_MAX_INLINE_BYTES = 8192
 DEFAULT_CACHE_MAX_AGE_DAYS = 14.0
 DEFAULT_CACHE_MAX_RUNS = 100
 VALID_REASONING_EFFORTS = {"minimal", "low", "medium", "high", "xhigh"}
+
+
+def normalize_review_lang(raw: Optional[str]) -> Optional[str]:
+    if raw is None:
+        return None
+    cleaned = raw.strip().lower()
+    if not cleaned or cleaned == "auto":
+        return None
+    if cleaned in ("zh", "zh-cn", "zh_cn", "zh-hans", "zh-tw", "chinese"):
+        return "zh"
+    if cleaned in ("en", "en-us", "en_us", "english"):
+        return "en"
+    raise ValueError(f"Unsupported --lang {raw!r}: choose 'auto', 'en', or 'zh'.")
 
 
 def strip_ansi(text: str) -> str:
@@ -589,6 +603,7 @@ def parse_events_jsonl(raw_jsonl: str) -> Dict[str, Any]:
     agent_messages: List[str] = []
     usage_totals: Dict[str, int] = {}
     has_usage = False
+    turn_completed = False
     errors: List[str] = []
     warnings: List[str] = []
     plain_lines: List[str] = []
@@ -627,6 +642,7 @@ def parse_events_jsonl(raw_jsonl: str) -> Dict[str, Any]:
                         if fallback_msg:
                             warnings.append(fallback_msg)
         elif ev_type == "turn.completed":
+            turn_completed = True
             u = ev.get("usage")
             if isinstance(u, dict):
                 for key in (
@@ -658,6 +674,7 @@ def parse_events_jsonl(raw_jsonl: str) -> Dict[str, Any]:
         "agent_messages": agent_messages,
         "token_usage": usage_totals if has_usage else None,
         "net_new_input_tokens": net_new_input,
+        "turn_completed": turn_completed,
         "errors": errors,
         "warnings": warnings,
         "plain_text": "\n".join(plain_lines).strip(),
@@ -1023,8 +1040,24 @@ def resolve_review_request(
                 "</specification>"
             )
 
+        lang_pref = normalize_review_lang(getattr(args, "lang", None))
+        if lang_pref is None:
+            if (spec_text and CJK_RE.search(spec_text)) or (optional_prompt and CJK_RE.search(optional_prompt)):
+                lang_pref = "zh"
+        if lang_pref == "zh":
+            lang_rule = "Write the entire review in Chinese using established repository terminology."
+        elif lang_pref == "en":
+            lang_rule = "Write the entire review in English using established repository terminology."
+        else:
+            lang_rule = "Match the language of the specification or focus instructions using established repository terminology."
+
         xml_parts.extend(
             [
+                "<execution_rules>\n"
+                f"- {lang_rule}\n"
+                "- Answer directly from repository evidence; do not invoke `agy`, `antigravity`, or nested `codex` CLIs.\n"
+                "- Keep read-only verification bounded to the target diff, specification, and direct cross-boundary callers; disclose unverified gaps explicitly instead of looping endlessly.\n"
+                "</execution_rules>",
                 "<anti_sycophancy_rules>\n"
                 "- Evaluate the code with zero co-author loyalty or benefit of the doubt.\n"
                 "- Do not praise style or offer filler summaries; challenge unstated assumptions and edge cases.\n"
@@ -2211,6 +2244,8 @@ def _execute_codex_run_with_workspace(
             "last_message_preview": None,
         },
         "output_bytes": 0,
+        "output_source": None,
+        "partial_output": False,
         "truncated": False,
         "paths": paths_record,
     }
@@ -2286,6 +2321,26 @@ def _execute_codex_run_with_workspace(
             meta["pid_start_id"] = get_process_start_id(proc.pid)
             meta["pgid"] = proc.pid
             write_json_atomic(meta_path, meta)
+
+        startup_line = (
+            f"[codex-delegate | started | run_id={run_id} | meta={meta_path} | "
+            f"inspect: codex_run.py runs {run_id} | cancel: codex_run.py cancel {run_id}]\n"
+        )
+        try:
+            err_fd: Optional[int] = sys.stderr.fileno()
+        except (OSError, ValueError, AttributeError):
+            err_fd = None
+        if err_fd is not None:
+            try:
+                os.write(err_fd, startup_line.encode("utf-8"))
+            except OSError:
+                pass
+        else:
+            try:
+                sys.stderr.write(startup_line)
+                sys.stderr.flush()
+            except OSError:
+                pass
 
         def feed_stdin() -> None:
             assert proc.stdin is not None
@@ -2391,6 +2446,22 @@ def _execute_codex_run_with_workspace(
 
         if _cancelled.is_set():
             terminate_process_group(proc)
+    except BaseException as exc:
+        p = proc_holder.get("proc")
+        if p is not None:
+            terminate_process_group(p)
+        try:
+            with meta_lock:
+                with hold_run_meta_lock(run_dir):
+                    if meta.get("status") == "running":
+                        meta["status"] = "failed"
+                        meta["finished_at"] = utc_now_iso()
+                        meta["duration_seconds"] = round(time.monotonic() - started_wall, 3)
+                        meta["errors"] = [*(meta.get("errors") or []), f"Runner aborted unexpectedly: {exc!r}"]
+                        write_json_atomic(meta_path, meta)
+        except OSError:
+            pass
+        raise
     finally:
         signal.signal(signal.SIGINT, prev_sigint)
         signal.signal(signal.SIGTERM, prev_sigterm)
@@ -2411,10 +2482,14 @@ def _execute_codex_run_with_workspace(
     )
 
     body = ""
+    output_source = "empty"
     if last_msg_path.is_file():
         body = last_msg_path.read_text(encoding="utf-8", errors="replace")
+        if body.strip():
+            output_source = "final_file"
     if not body.strip() and parsed["agent_messages"]:
         body = parsed["agent_messages"][-1]
+        output_source = "events_fallback"
         last_msg_path.write_text(body, encoding="utf-8")
     elif not last_msg_path.is_file():
         last_msg_path.write_text("", encoding="utf-8")
@@ -2443,6 +2518,12 @@ def _execute_codex_run_with_workspace(
         final_rc = proc.returncode if proc.returncode is not None else 1
         if not errors_list and warnings_list:
             errors_list.extend(warnings_list)
+
+    partial_output = (
+        (status != "succeeded" and bool(body.strip()))
+        or (status == "succeeded" and output_source == "empty")
+        or (status == "succeeded" and output_source == "events_fallback" and not parsed["turn_completed"])
+    )
 
     rollout_ctx = read_rollout_context_usage(home, resolved_tid)
     final_model = meta["model"]
@@ -2476,6 +2557,8 @@ def _execute_codex_run_with_workspace(
                     "errors": errors_list,
                     "warnings": warnings_list,
                     "output_bytes": output_bytes,
+                    "output_source": output_source,
+                    "partial_output": partial_output,
                     "truncated": truncated,
                 }
             )
@@ -2498,9 +2581,10 @@ def _execute_codex_run_with_workspace(
         else:
             ctx_part = f" | ctx={context_usage['context_tokens']}"
     warn_part = f" | warnings={len(warnings_list)}" if warnings_list else ""
+    partial_part = " | partial=true" if partial_output else ""
     header = (
         f"[codex-delegate | run_id={run_id} | thread_id={tid_str} | "
-        f"status={status}{wt_part} | tokens({tok_str}){net_part}{ctx_part}{warn_part} | output={last_msg_path}]"
+        f"status={status}{wt_part} | tokens({tok_str}){net_part}{ctx_part}{warn_part}{partial_part} | output={last_msg_path}]"
     )
 
     sections: List[str] = [header]
@@ -2512,7 +2596,14 @@ def _execute_codex_run_with_workspace(
             diag_lines.append(f"Stderr tail ({stderr_path}):\n{clean_stderr[-1500:]}")
         sections.append("\n".join(diag_lines))
     if rendered_body:
-        sections.append(rendered_body)
+        if partial_output:
+            sections.append(
+                "[PARTIAL / UNFINISHED OUTPUT: run lacked a verified final completion output; "
+                "treat below strictly as unfinished intermediate notes, not a final verdict]\n\n"
+                + rendered_body
+            )
+        else:
+            sections.append(rendered_body)
 
     sys.stdout.write("\n\n".join(sections) + "\n")
     return final_rc
@@ -2534,9 +2625,149 @@ def is_meta_run_active(mdata: Dict[str, Any]) -> bool:
         return True
     runner_pid = mdata.get("runner_pid")
     runner_start_id = mdata.get("runner_start_id") if isinstance(mdata.get("runner_start_id"), str) else None
-    if pid is None and isinstance(runner_pid, int) and matches_process_identity(runner_pid, runner_start_id):
+    if isinstance(runner_pid, int) and matches_process_identity(runner_pid, runner_start_id):
         return True
     return False
+
+
+def _parse_utc_iso_seconds(raw: Optional[str]) -> Optional[float]:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    text = raw.strip()
+    try:
+        parsed = datetime.strptime(text, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+        return max(0.0, round((datetime.now(timezone.utc) - parsed).total_seconds(), 1))
+    except ValueError:
+        return None
+
+
+def _summarize_run_meta(run_dir: Path, mdata: Dict[str, Any]) -> Dict[str, Any]:
+    active = is_meta_run_active(mdata)
+    raw_status = str(mdata.get("status") or "unknown")
+    effective_status = raw_status if (raw_status != "running" or active) else "stale_running"
+    progress = mdata.get("progress") if isinstance(mdata.get("progress"), dict) else {}
+    paths = mdata.get("paths") if isinstance(mdata.get("paths"), dict) else {}
+    dur = mdata.get("duration_seconds")
+    elapsed = _parse_utc_iso_seconds(mdata.get("started_at")) if effective_status == "running" else dur
+    return {
+        "run_id": str(mdata.get("run_id") or run_dir.name),
+        "subcommand": mdata.get("subcommand"),
+        "status": effective_status,
+        "raw_status": raw_status,
+        "is_active": active,
+        "thread_id": mdata.get("thread_id"),
+        "model": mdata.get("model"),
+        "reasoning_effort": mdata.get("reasoning_effort"),
+        "cwd": mdata.get("cwd"),
+        "started_at": mdata.get("started_at"),
+        "finished_at": mdata.get("finished_at"),
+        "elapsed_seconds": elapsed,
+        "completed_commands": progress.get("completed_commands", 0),
+        "agent_messages": progress.get("agent_messages", 0),
+        "last_event_at": progress.get("last_event_at"),
+        "last_message_preview": progress.get("last_message_preview"),
+        "output_source": mdata.get("output_source"),
+        "partial_output": bool(mdata.get("partial_output", False)),
+        "truncated": bool(mdata.get("truncated", False)),
+        "meta_path": paths.get("meta") or str(run_dir / "meta.json"),
+        "last_message_path": paths.get("last_message") or str(run_dir / "last_message.md"),
+    }
+
+
+def handle_runs(args: argparse.Namespace) -> int:
+    home = get_home_dir()
+    cache_root = resolve_cache_dir(getattr(args, "cache_dir", None), home)
+    runs_dir = cache_root / "runs"
+
+    explicit_id = getattr(args, "run_id_opt", None) or getattr(args, "run_id_pos", None)
+    use_last = bool(getattr(args, "last", False))
+    active_only = bool(getattr(args, "active", False))
+    limit = int(getattr(args, "limit", 10))
+    if limit <= 0:
+        sys.stderr.write("Error: --limit must be > 0.\n")
+        return 2
+
+    if explicit_id and use_last:
+        sys.stderr.write("Error: Cannot combine `<run_id>` with `--last`.\n")
+        return 2
+
+    entries: List[Tuple[str, float, Path, Dict[str, Any]]] = []
+    if runs_dir.is_dir():
+        for entry in runs_dir.iterdir():
+            mfile = entry / "meta.json"
+            if not mfile.is_file():
+                continue
+            try:
+                mdata = json.loads(mfile.read_text(encoding="utf-8"))
+                mtime = mfile.stat().st_mtime
+            except (OSError, json.JSONDecodeError):
+                continue
+            if not isinstance(mdata, dict):
+                continue
+            started_key = str(mdata.get("started_at") or "")
+            entries.append((started_key, mtime, entry, mdata))
+
+    entries.sort(key=lambda item: (item[0], item[1], item[2].name), reverse=True)
+
+    if explicit_id or use_last:
+        target_summary: Optional[Dict[str, Any]] = None
+        if explicit_id:
+            try:
+                rid = validate_run_id_token(explicit_id)
+            except ValueError as exc:
+                sys.stderr.write(f"Error: {exc}\n")
+                return 2
+            mpath = runs_dir / rid / "meta.json"
+            if not mpath.is_file():
+                sys.stderr.write(f"Error: Run not found: {rid}\n")
+                return 1
+            try:
+                mdata = json.loads(mpath.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                sys.stderr.write(f"Error: Failed to read meta.json for {rid}: {exc}\n")
+                return 1
+            target_summary = _summarize_run_meta(runs_dir / rid, mdata)
+        else:
+            if not entries:
+                sys.stderr.write(f"Error: No cached runs found under {runs_dir}\n")
+                return 1
+            _, _, rdir, mdata = entries[0]
+            target_summary = _summarize_run_meta(rdir, mdata)
+
+        if getattr(args, "json", False):
+            sys.stdout.write(json.dumps({"run": target_summary}, indent=2, ensure_ascii=False) + "\n")
+        else:
+            s = target_summary
+            dur_str = f"{s['elapsed_seconds']}s" if s["elapsed_seconds"] is not None else "n/a"
+            sys.stdout.write(
+                f"run_id: {s['run_id']}\n"
+                f"status: {s['status']} (active={s['is_active']}, partial={s['partial_output']})\n"
+                f"subcommand: {s['subcommand']} | thread_id: {s['thread_id'] or 'none'}\n"
+                f"elapsed: {dur_str} | completed_commands: {s['completed_commands']} | last_event_at: {s['last_event_at'] or 'none'}\n"
+                f"meta: {s['meta_path']}\n"
+                f"last_message: {s['last_message_path']}\n"
+            )
+        return 0
+
+    summaries = [_summarize_run_meta(rdir, mdata) for _, _, rdir, mdata in entries]
+    if active_only:
+        summaries = [s for s in summaries if s["is_active"]]
+    summaries = summaries[:limit]
+
+    if getattr(args, "json", False):
+        sys.stdout.write(json.dumps({"cache_dir": str(cache_root), "runs": summaries}, indent=2, ensure_ascii=False) + "\n")
+    else:
+        if not summaries:
+            sys.stdout.write("No matching Codex runs.\n")
+        else:
+            for s in summaries:
+                dur_str = f"{s['elapsed_seconds']}s" if s["elapsed_seconds"] is not None else "n/a"
+                p_flag = " [PARTIAL]" if s["partial_output"] else ""
+                sys.stdout.write(
+                    f"{s['run_id']} | {s['status']}{p_flag} | cmds={s['completed_commands']} | "
+                    f"elapsed={dur_str} | thread={s['thread_id'] or 'none'}\n"
+                )
+    return 0
 
 
 def handle_cancel(args: argparse.Namespace) -> int:
@@ -2917,6 +3148,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="Inspect Codex CLI launcher resolution, proxy wrapper, version, and config defaults.",
     )
 
+    runs_parser = subparsers.add_parser(
+        "runs",
+        parents=[common],
+        help="Inspect active or recent Codex runs (live elapsed time, completed commands, and partial-output flags).",
+    )
+    runs_parser.add_argument("run_id_pos", nargs="?", default=None, help="Optional <run_id> to inspect in detail.")
+    runs_parser.add_argument("--run-id", dest="run_id_opt", default=None, help="Specific <run_id> to inspect in detail.")
+    runs_parser.add_argument("--last", action="store_true", help="Inspect the most recent run.")
+    runs_parser.add_argument("--active", action="store_true", help="List only actively running Codex runs.")
+    runs_parser.add_argument("--limit", type=int, default=10, help="Maximum number of recent runs to list (default: 10).")
+    runs_parser.add_argument("--json", action="store_true", help="Emit JSON output.")
+
     start_parser = subparsers.add_parser(
         "start",
         parents=[common],
@@ -3028,6 +3271,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Keep Codex persistent memories enabled during adversarial-review.",
     )
     adv_parser.add_argument(
+        "--lang",
+        default=None,
+        help="Explicit review output language ('auto', 'en', or 'zh'; auto-detects Chinese from --spec/focus).",
+    )
+    adv_parser.add_argument(
         "stdin_marker",
         nargs="?",
         default=None,
@@ -3060,6 +3308,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = parser.parse_args(argv)
     if args.subcommand == "status":
         return handle_status(args)
+    if args.subcommand == "runs":
+        return handle_runs(args)
     if args.subcommand == "cancel":
         return handle_cancel(args)
     if args.subcommand == "cleanup":

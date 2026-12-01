@@ -2,10 +2,10 @@
 name: codex-roundtable
 description: >-
   Run an evidence-gated three-way roundtable uniting User, Antigravity, and Codex.
-  Use to deliberate architecture, bugs, or trade-offs together ("three-way
-  roundtable", "拉上 Codex 一起讨论"), spawn a dedicated roundtable Conversation
-  ("open a roundtable session", "新开 session 讨论"), or close a deliberation
-  into a Resolution Brief.
+  Use for multi-turn architecture, bug, or trade-off decisions ("three-way
+  roundtable", "拉上 Codex 一起讨论", "一起商量权衡"), spawning a dedicated
+  roundtable Conversation ("open a roundtable session", "新开 session 讨论"), or
+  closing a deliberation into a Resolution Brief.
 ---
 
 # Three-Way Roundtable (User × Antigravity × Codex)
@@ -19,8 +19,9 @@ Facilitate a disciplined three-party deliberation where Antigravity and Codex in
 
 ### 1. Intake: In-Place vs Dedicated `Conversation`
 
-- **In-place (default)**: Initialize the `Roundtable Ledger` in the current `Conversation` (or recover state after `/compact` via `show`):
-  `python3 <skill_dir>/scripts/roundtable_ctl.py init --topic "<topic>"`
+- **In-place (default)**: Initialize the `Roundtable Ledger` in the current `Conversation` (auto-detecting Chinese/English templates from topic/content or explicit `--lang zh|en`, and recording `--question` / `--scope` / `--verify` so thread rotations preserve hard guardrails; recover state after `/compact` via `show`):
+  `python3 <skill_dir>/scripts/roundtable_ctl.py init --topic "<topic>" [--question "<core question>"] [--scope "<guardrail>"]`
+- **Lightweight second-opinion shortcut**: If the user only needs a fast one-shot sanity check or defect hunt without multi-turn trade-off decisions, use [codex-delegate](../codex-delegate/SKILL.md) instead of opening a full roundtable ledger.
 - **Dedicated `Conversation`** (when asked to open a separate discussion window):
   `python3 <skill_dir>/scripts/roundtable_ctl.py spawn --topic "<topic>" --question "<core question>" --evidence "<path:line>" --scope "<guardrail>"`
   - `spawn` writes a self-contained `handoff_brief.md`, links `parent_conversation_id`, and opens the dedicated `Conversation` (or prints a ready-to-copy Handoff Prompt on sandbox/offline fallback).
@@ -39,7 +40,7 @@ Facilitate a disciplined three-party deliberation where Antigravity and Codex in
     - **Codex track**: keep a single `Codex Thread` (avoid nested subagent fan-out inside `codex exec`), framing the `Neutral Brief` around the same 2–3 non-overlapping sub-questions with bounded exploration and explicit gap reporting.
 - **Send an unbiased `Neutral Brief`** in the user's conversation language via `--prompt-file` or stdin on Round 1 (`codex_run.py start --fresh --cwd <repo_root> --prompt-file <brief.md>`) and on **every new mid-session sub-topic** (`reply <thread_id>` or `fork <thread_id>`):
   - Restate only the core question (or the 2–3 non-overlapping sub-questions on broad topics), constraints, and primary file/log/spec pointers without Antigravity's hypothesis or leanings, stripping meta-routing phrases (such as *"discuss with Codex and Antigravity"*).
-  - Include a single-party role header telling Codex it is already answering as the Codex peer in this roundtable: inspect primary repository sources directly, report remaining evidence gaps explicitly rather than looping, write complete, natural sentences in the user's language using established domain terms, and do not invoke `agy`, `antigravity`, or nested `codex` CLIs.
+  - Include a single-party role header telling Codex it is already answering as the Codex peer in this roundtable: match the user's language and established repository terminology, ground every claim in primary `file:line` or command outputs, report remaining evidence gaps explicitly rather than looping (the foreground host owns plain-language human synthesis per ADR-0003), and do not invoke `agy`, `antigravity`, or nested `codex` CLIs.
   - Explicitly invite Codex to run read-only verification scripts and repository inspections (and scope `git status` to relevant paths on dirty repos).
 - **Investigate independently in parallel**: While `codex_run.py` runs in the background (waiting on reactive task wakeup), complete Antigravity's direct or subagent primary-source tracks to form an independent view before reading Codex's `last_message.md`.
 - **Done when**: Both Antigravity's primary-source findings (including any remaining sub-track gaps) and `codex_run.py`'s completed output (`thread_id`, token usage, `last_message.md` path) are ready.

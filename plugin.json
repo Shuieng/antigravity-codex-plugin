@@ -2,14 +2,14 @@
   "name": "antigravity-codex-plugin",
   "displayName": "Antigravity Codex Plugin",
   "version": "0.1.0",
-  "description": "Asynchronous Codex CLI delegation, isolated worktree mutations, adversarial code reviews, and evidence-gated three-way roundtables without synchronous MCP timeouts.",
+  "description": "Pair Antigravity's plain-language host assistant with Codex as complementary models—driving Codex, translating dense output into human prose, and breaking single-AI monologues via async delegation, isolated worktrees, blind roundtables, and fresh adversarial reviews.",
   "logo": "assets/logo.svg",
   "author": "Shuieng Yuan",
   "homepage": "https://github.com/yss-off/antigravity-codex-plugin",
   "repository": "https://github.com/yss-off/antigravity-codex-plugin",
   "suggestedPrompts": [
-    "Check Codex CLI readiness and delegate a deep read-only architectural audit in the background",
-    "Run a fresh adversarial review on my uncommitted changes against the settled specification",
-    "Start a three-way roundtable with Codex to evaluate trade-offs on our design options"
+    "This bug keeps resisting fixes—bring in Codex as a fresh second opinion, check the code, and explain the root cause in plain language",
+    "Let's weigh our architecture options in a blind three-way roundtable with Codex so we catch blind spots before choosing",
+    "Run a fresh adversarial review on my current changes against the settled plan, filter out noise, and highlight must-fix risks"
   ]
 }

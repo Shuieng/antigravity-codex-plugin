@@ -322,6 +322,7 @@ def test_installer_and_bilingual_readmes_are_complete_and_free_of_personal_paths
         "--link",
         "customization://antigravity-codex-plugin",
         "status",
+        "runs",
         "start",
         "reply",
         "fork",
@@ -332,12 +333,25 @@ def test_installer_and_bilingual_readmes_are_complete_and_free_of_personal_paths
         "roundtable_ctl.py",
         "GLOSSARY.md",
         "docs/adr/",
+        "0003-pair-complementary-models-with-foreground-human-mediation.md",
         "python3 -m pytest -v",
         "LICENSE",
     ]
     for token in shared_required_tokens:
         assert token in en_text, f"Missing {token!r} in README.md"
         assert token in zh_text, f"Missing {token!r} in README.zh-CN.md"
+
+    # ADR-0003 positioning alignment across READMEs, plugin.json, and dual-theme hero SVGs
+    assert "plain-language" in en_text.lower() or "plain language" in en_text.lower()
+    assert "complementary" in en_text.lower()
+    assert "说人话" in zh_text and "互补" in zh_text
+    manifest_text = (REPO_ROOT / "plugin.json").read_text(encoding="utf-8").lower()
+    assert "plain-language" in manifest_text and "complementary" in manifest_text
+    for svg_name in ("hero-light.svg", "hero-dark.svg"):
+        svg_path = REPO_ROOT / ".github" / "assets" / svg_name
+        assert svg_path.is_file()
+        svg_raw = svg_path.read_text(encoding="utf-8")
+        assert "complementary" in svg_raw.lower() and "plain" in svg_raw.lower()
 
     for doc_name, doc_text in (("README.md", en_text), ("README.zh-CN.md", zh_text)):
         assert not re.search(r"--prompt(?!-file)\b", doc_text), (
