@@ -13,7 +13,7 @@ description: >-
 
 Execute one-shot or multi-turn `Codex Thread` tasks, isolated worktree mutations, and read-only reviews in the background through [codex_run.py](./scripts/codex_run.py) (resolve `<skill_dir>` to the directory containing this `SKILL.md`).
 
-- **Language rule**: Match the user's active conversation language in every user-facing response, synthesis, diff summary, and review report.
+- **Language & terminology rule**: Match the user's active conversation language across delegated prompts and every user-facing response, synthesis, diff summary, and review report, translating compressed technical output into clear, everyday prose anchored to established repository terminology.
 - **Execution boundary**: Invoke `codex_run.py` via `run_command` rather than synchronous `codex` MCP tools (3-minute wall-clock cutoff). Route three-party deliberations uniting User + Antigravity + Codex to [codex-roundtable](../codex-roundtable/SKILL.md).
 
 ## Subcommands & Dynamic Effort Selection
@@ -39,7 +39,7 @@ Execute one-shot or multi-turn `Codex Thread` tasks, isolated worktree mutations
 ### 1. Preflight & Stdin/File Prompt Delivery
 
 - Run `python3 <skill_dir>/scripts/codex_run.py status` (`WaitMsBeforeAsync: 5000`) once per `Conversation` when local CLI readiness or config defaults are unknown.
-- Deliver prompts via `--prompt-file <path>` or standard input (`-` / heredoc) so multi-line text, quotes, backticks, `$` variables, and math formulas pass through uncorrupted.
+- Deliver prompts via `--prompt-file <path>` or standard input (`-` / heredoc) so multi-line text, quotes, backticks, `$` variables, and math formulas pass through uncorrupted. Strip meta-routing instructions (such as *"ask Codex / discuss with Antigravity"*) and state that Codex should answer directly from repository evidence—do not invoke `agy`, `antigravity`, or nested `codex` CLIs.
 - **Done when**: `status` reports `"ok": true` and the prompt is staged via file or stdin.
 
 ### 2. Asynchronous Launch & Reactive Completion

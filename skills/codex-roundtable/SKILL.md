@@ -12,7 +12,7 @@ description: >-
 
 Facilitate a disciplined three-party deliberation where Antigravity and Codex independently investigate primary evidence, reconcile factual misreads backstage, and present clear trade-offs for the human to decide.
 
-- **Language rule**: Match the user's active conversation language in every user-facing reply, synthesis, decision prompt, and summary.
+- **Language & terminology rule**: Match the user's active conversation language end-to-end across every `Neutral Brief`, `Roundtable Ledger` entry, `Resolution Brief`, and user-facing reply (avoid drafting backstage briefs or ledgers in English when the user speaks another language). Anchor domain terms to the repository's approved specs and docs rather than coining makeshift metaphors, management buzzwords, or telegraphic shorthand.
 - **Execution boundary**: Run all Codex CLI turns asynchronously in the background via `run_command` using [codex_run.py](../codex-delegate/scripts/codex_run.py) (`start`, `reply`, `fork`, `adversarial-review`) to avoid the 3-minute synchronous MCP wall. Manage ledger state, dedicated `Conversation` spawning, and resolution artifacts via [roundtable_ctl.py](./scripts/roundtable_ctl.py) (resolve `<skill_dir>` to the directory containing this `SKILL.md`).
 
 ## Workflow
@@ -32,8 +32,9 @@ Facilitate a disciplined three-party deliberation where Antigravity and Codex in
 - **Check `Codex Thread` rotation**: Before switching major topics or whenever `update` emits `ROTATE_RECOMMENDED` (>= 70% real context occupancy via `--context-tokens`/`--context-window`, or >= 1,000,000 cumulative net input tokens), run:
   `python3 <skill_dir>/scripts/roundtable_ctl.py rotate-check --roundtable-id <id> [--new-topic "<topic>"]`
   When `ROTATE_RECOMMENDED` fires, start a `--fresh` `Codex Thread` (`codex_run.py start --fresh`) seeded solely with the compact Three-Bucket summary from `rotate-check`, then record `--codex-thread-id <new_id> --rotated [--new-topic "<topic>"]` via `update`.
-- **Send an unbiased `Neutral Brief`** via `--prompt-file` or stdin on Round 1 (`codex_run.py start --fresh --cwd <repo_root> --prompt-file <brief.md>`) and on **every new mid-session sub-topic** (`reply <thread_id>` or `fork <thread_id>`):
-  - State only the user's question, constraints, concise response expectation, and primary file/log pointers without Antigravity's hypothesis or leanings.
+- **Send an unbiased `Neutral Brief`** in the user's conversation language via `--prompt-file` or stdin on Round 1 (`codex_run.py start --fresh --cwd <repo_root> --prompt-file <brief.md>`) and on **every new mid-session sub-topic** (`reply <thread_id>` or `fork <thread_id>`):
+  - Restate only the core question, constraints, and primary file/log pointers without Antigravity's hypothesis or leanings, stripping meta-routing phrases (such as *"discuss with Codex and Antigravity"*).
+  - Include a single-party role header telling Codex it is already answering as the Codex peer in this roundtable: inspect primary repository sources directly, write complete, natural sentences in the user's language using established domain terms, and do not invoke `agy`, `antigravity`, or nested `codex` CLIs.
   - Explicitly invite Codex to run read-only verification scripts and repository inspections (and scope `git status` to relevant paths on dirty repos).
 - **Investigate independently in parallel**: While `codex_run.py` runs in the background (waiting on reactive task wakeup), inspect primary code, configs, and logs directly to form Antigravity's independent view before reading Codex's `last_message.md`.
 - **Done when**: Both Antigravity's primary-source findings and `codex_run.py`'s completed output (`thread_id`, token usage, `last_message.md` path) are ready.
@@ -46,16 +47,16 @@ Facilitate a disciplined three-party deliberation where Antigravity and Codex in
   2. **Round 2 (strictly evidence-gated, hard cap 2)**: Run a 2nd and final backstage `reply` **only when Round 1 produced new script measurements or newly discovered code evidence** requiring peer verification. Stop backstage exchange once remaining differences are value trade-offs.
 - **Done when**: Factual discrepancies are reconciled against primary evidence in at most 2 backstage rounds.
 
-### 4. Neutral Clerk Synthesis & `Roundtable Ledger` Update
+### 4. Plain-Language Human Synthesis & `Roundtable Ledger` Update
 
-- Update the disk-backed Three-Bucket `Roundtable Ledger` after every substantive turn (pass `codex_run.py`'s `net_in` via `--add-net-input-tokens` and `ctx` via `--context-tokens`/`--context-window` rather than cached billed totals so rotation tracks real context occupancy):
+- Update the disk-backed Three-Bucket `Roundtable Ledger` in the user's conversation language after every substantive turn, tagging ledger facts, claims, and recommendations as `[Grounded: <file:line or measurement>]` or `[Hypothesis: <cheapest check to falsify>]` (pass `codex_run.py`'s `net_in` via `--add-net-input-tokens` and `ctx` via `--context-tokens`/`--context-window` rather than cached billed totals so rotation tracks real context occupancy):
   `python3 <skill_dir>/scripts/roundtable_ctl.py update --roundtable-id <id> --codex-thread-id <tid> --increment-round --add-net-input-tokens <net_in> --add-billed-input-tokens <in> --context-tokens <ctx> --context-window <win> --add-fact "..." --set-claims "..." --add-tradeoff "..." --add-decision "..."`
   *(After `/compact` or a `/btw` promotion, `update`/`resolve` automatically rebinds `$ANTIGRAVITY_CONVERSATION_ID` while preserving old ID aliases; run `roundtable_ctl.py show` first to recover full ledger state in one call.)*
-- Deliver an impartial, plain-language clerk synthesis in the user's conversation language:
-  1. **Bottom Line First**: State what verified evidence shows in everyday terms, explaining essential technical terms in one sentence on first use.
-  2. **Side-by-Side Peer Views**: Present **Antigravity** and **Codex** neutrally, preserving Codex's verbatim core claims/caveats alongside the exact raw output path (`last_message.md`) from `codex_run.py`.
-  3. **Provenance-Tagged Recommendations & Minimal Decisions**: Tag every joint design recommendation as `[Grounded: <file:line or measurement>]` or `[Hypothesis: <cheapest check to falsify>]`, then list all open normative trade-offs from the ledger with unambiguous option IDs (e.g., `T1-A/B`, `T2-A/B`).
-- **Done when**: `ledger.json` and `ledger.md` reflect the turn's Three Buckets (`Verified Facts`, `Falsifiable Technical Claims`, `Normative Trade-offs` & `Locked Decisions`) with zero project file edits.
+- Keep `[Grounded: ...]`, `[Hypothesis: ...]`, and Three-Bucket schema labels (`Verified Facts`, `Falsifiable Technical Claims`, `Normative Trade-offs`) backstage in `ledger.json` / `ledger.md` and `resolution_brief.md`—translate both peers' findings into natural, everyday human prose for the user:
+  1. **Bottom Line First**: State what verified evidence means for the user's goal in everyday cause-and-effect language. Explain any necessary domain or statistical shorthand (e.g., confidence intervals crossing zero, baseline MSE, counterfactual splits) in half a plain sentence on first mention, and link `last_message.md` plus `ledger.md` for full raw detail.
+  2. **Linear Conversational Flow**: Organize in readable paragraphs and short bullets around three natural headings in the user's language (**1. What we verified / 我们查实了什么**, **2. Where we differ & why / 我俩哪里想得不一样**, **3. Options for your decision / 需要你拍板的选项**) rather than dense formula-stuffed side-by-side tables or literal philosophy-of-science jargon.
+  3. **Clear Decision Options**: Present only genuine open trade-offs from the ledger in plain terms with unambiguous option labels (e.g., `Option A / Option B` or `选项 A / 选项 B`) and concrete engineering consequences.
+- **Done when**: `ledger.json` and `ledger.md` record the turn's provenance-tagged Three Buckets (`Verified Facts`, `Falsifiable Technical Claims`, `Normative Trade-offs` & `Locked Decisions`) with zero project file edits, and the user-facing reply reads naturally without raw protocol tags or telegraphic shorthand.
 
 ### 5. Closing (`Resolution Brief`) & Mandatory `--fresh` Post-Implementation Review
 

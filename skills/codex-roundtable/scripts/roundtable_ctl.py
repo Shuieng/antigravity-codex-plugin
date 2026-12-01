@@ -335,6 +335,7 @@ def render_seed_summary(ledger: dict[str, Any], next_topic: str | None = None) -
         "",
         f"- **Active Topic**: {effective_topic}",
         f"- **Prior Rounds Completed**: {ledger.get('round_count', 0)}",
+        "- **Peer Role & Prose**: You are answering directly as the Codex peer in this roundtable. Write complete, natural sentences in the user's language using established repository terminology; do not invoke `agy`, `antigravity`, or nested `codex` CLIs.",
         "",
         "## Verified Facts (Ground Truth)",
         format_bullet_list(ledger.get("verified_facts") or []),
@@ -681,10 +682,10 @@ def render_handoff_brief(
         format_bullet_list(effective_scope),
         "",
         "## Protocol Bootstrap",
-        "1. Activate the `codex-roundtable` skill and match the user's conversation language.",
+        "1. Activate the `codex-roundtable` skill and match the user's active conversation language across the `Neutral Brief`, `Roundtable Ledger`, and plain-language user synthesis.",
         f'2. Recover ledger state and bind this Conversation: `python3 {q_self}{cache_flag} show --roundtable-id {q_rt} --conversation-id "$ANTIGRAVITY_CONVERSATION_ID"`',
-        f"3. Frame Round 1 as an unbiased `Neutral Brief` via `python3 {q_codex} start --fresh --cwd <repo_root> --prompt-file <neutral_brief.md>` while investigating primary sources independently in parallel.",
-        f"4. When settled, run `python3 {q_self}{cache_flag} resolve --roundtable-id {q_rt}` to emit `resolution_brief.md` and return to the parent Conversation.",
+        f"3. Frame Round 1 as an unbiased `Neutral Brief` (stating Codex's single-party peer role: answer directly in complete sentences and do not invoke `agy`, `antigravity`, or nested `codex` CLIs) via `python3 {q_codex} start --fresh --cwd <repo_root> --prompt-file <neutral_brief.md>` while investigating primary sources independently in parallel.",
+        f"4. Keep `[Grounded: ...]` / `[Hypothesis: ...]` tags backstage in the ledger, explain findings to the human in everyday prose, and when settled run `python3 {q_self}{cache_flag} resolve --roundtable-id {q_rt}` to emit `resolution_brief.md` and return to the parent Conversation.",
         "",
     ]
     return "\n".join(lines)
@@ -712,7 +713,7 @@ def render_handoff_prompt(
         f"Read the self-contained Handoff Brief at `{brief_path}` and attach to Roundtable Ledger "
         f'`{roundtable_id}` (`python3 {q_self}{cache_flag} show --roundtable-id {q_rt} --conversation-id "$ANTIGRAVITY_CONVERSATION_ID"`). '
         f"Follow strict read-only dual investigation with an unbiased Neutral Brief, evidence-gated "
-        f"Backstage Cross-Check, and conclude with `python3 {q_self}{cache_flag} resolve --roundtable-id {q_rt}`."
+        f"Backstage Cross-Check, plain-language human synthesis, and conclude with `python3 {q_self}{cache_flag} resolve --roundtable-id {q_rt}`."
     )
 
 

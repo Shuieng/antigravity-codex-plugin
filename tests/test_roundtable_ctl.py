@@ -1331,6 +1331,78 @@ def test_btw_promotion_id_rebind_standalone_resolve_cleanup_reopen_and_context_r
     assert "--standalone" in help_res.stdout
 
 
+def test_brief_templates_and_skills_enforce_anti_recursion_and_plain_language_synthesis(
+    tmp_path: Path,
+) -> None:
+    cache_dir = tmp_path / "cache"
+    init_res = run_ctl(
+        "--cache-dir",
+        str(cache_dir),
+        "init",
+        "--roundtable-id",
+        "rt-human-prose",
+        "--topic",
+        "V2 5A 归一化与带内信噪比权衡",
+    )
+    assert init_res.returncode == 0, init_res.stderr
+
+    rot_res = run_ctl(
+        "--cache-dir",
+        str(cache_dir),
+        "rotate-check",
+        "--roundtable-id",
+        "rt-human-prose",
+        "--json",
+    )
+    assert rot_res.returncode == 0, rot_res.stderr
+    seed_summary = json.loads(rot_res.stdout)["seed_summary"]
+    assert re.search(r"do not invoke.*`agy`", seed_summary, flags=re.IGNORECASE)
+    assert "complete, natural sentences" in seed_summary.lower()
+
+    sp_res = run_ctl(
+        "--cache-dir",
+        str(cache_dir),
+        "spawn",
+        "--roundtable-id",
+        "rt-human-prose-spawn",
+        "--topic",
+        "第 3.1 节架构定位",
+        "--question",
+        "从第一性原理审视第 3.1 节各子小节是否必要",
+    )
+    assert sp_res.returncode == 0, sp_res.stderr
+    handoff_md = (
+        cache_dir / "roundtables" / "rt-human-prose-spawn" / "handoff_brief.md"
+    ).read_text(encoding="utf-8")
+    assert re.search(r"do not invoke.*`agy`", handoff_md, flags=re.IGNORECASE)
+    assert "plain-language" in handoff_md.lower() or "plain language" in handoff_md.lower()
+
+    rt_skill = SKILL_MD_PATH.read_text(encoding="utf-8")
+    assert "verbatim" not in rt_skill.lower(), (
+        "codex-roundtable SKILL.md must translate peer claims into plain prose rather than copying Codex verbatim"
+    )
+    assert re.search(r"do not invoke.*`agy`", rt_skill, flags=re.IGNORECASE), (
+        "codex-roundtable SKILL.md must forbid nested agy/antigravity CLI recursion inside Neutral Briefs"
+    )
+    assert "Neutral Brief" in rt_skill and "Roundtable Ledger" in rt_skill
+    assert re.search(
+        r"match the user's active conversation language.*Neutral Brief",
+        rt_skill,
+        flags=re.IGNORECASE | re.DOTALL,
+    ), (
+        "Language rule must cover backstage Neutral Briefs and Roundtable Ledgers to prevent translationese"
+    )
+    assert re.search(r"keep.*`\[Grounded:.*backstage|only in.*`Roundtable Ledger`", rt_skill, flags=re.IGNORECASE | re.DOTALL), (
+        "codex-roundtable SKILL.md must keep [Grounded:...]/[Hypothesis:...] and bucket headers in disk artifacts rather than user-facing chat"
+    )
+
+    delegate_skill = (REPO_ROOT / "skills" / "codex-delegate" / "SKILL.md").read_text(encoding="utf-8")
+    assert re.search(r"do not invoke.*`agy`", delegate_skill, flags=re.IGNORECASE), (
+        "codex-delegate SKILL.md must guard delegated prompts against recursive agy/codex CLI invocation"
+    )
+
+
+
 
 
 
