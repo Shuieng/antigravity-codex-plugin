@@ -285,7 +285,7 @@ def test_installer_and_bilingual_readmes_are_complete_and_free_of_personal_paths
 
     for path in (INSTALL_SCRIPT, readme_en, readme_zh):
         text = path.read_text(encoding="utf-8")
-        assert "/home/yss" not in text, f"{path.name} must not contain hardcoded /home/yss path"
+        assert str(Path.home()) not in text, f"{path.name} must not contain hardcoded home directory path"
         assert "/home/" not in text, f"{path.name} must not contain hardcoded /home/ paths"
         assert "/Users/" not in text, f"{path.name} must not contain hardcoded /Users/ paths"
 
