@@ -3,8 +3,11 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 from pathlib import Path
+
+import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 INSTALL_SCRIPT = REPO_ROOT / "scripts" / "install_local.sh"
@@ -427,6 +430,187 @@ def test_self_wipe_guard_refuses_install_and_uninstall_when_plugin_dir_overlaps_
     assert res_nested_uninst.returncode != 0
 
 
+@pytest.fixture
+def isolated_checkout(tmp_path: Path) -> Path:
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    for item in EXPECTED_RUNTIME_ITEMS | {"scripts"}:
+        source = REPO_ROOT / item
+        if source.is_dir():
+            shutil.copytree(source, checkout / item)
+        else:
+            shutil.copy2(source, checkout / item)
+    return checkout
+
+
+@pytest.mark.parametrize("action", ["install", "uninstall"])
+@pytest.mark.parametrize("route", ["cross-existing-parent", "dot", "symlink-and-nested-dotdot"])
+def test_installer_refuses_overlap_through_missing_path_components(
+    tmp_path: Path, isolated_checkout: Path, action: str, route: str,
+) -> None:
+    env, *_ = make_isolated_env(tmp_path)
+    alias = tmp_path / "alias"
+    alias.symlink_to(isolated_checkout, target_is_directory=True)
+    env["GEMINI_CONFIG_DIR"] = {
+        "cross-existing-parent": f"{tmp_path}/missing/../../{tmp_path.name}/checkout",
+        "dot": f"{tmp_path}/missing/./.././checkout",
+        "symlink-and-nested-dotdot": f"{tmp_path}/missing/../alias/one/two/../../.",
+    }[route]
+    result = subprocess.run(
+        [str(isolated_checkout / "scripts" / "install_local.sh"), action],
+        env=env, text=True, capture_output=True, timeout=15,
+    )
+    assert result.returncode != 0, result.stdout
+    assert "overlaps repository root" in result.stderr
+    assert not (tmp_path / "missing").exists()
+    assert not (isolated_checkout / "plugins").exists()
+
+
+def test_install_rechecks_overlap_after_creating_plugin_parent(
+    tmp_path: Path, isolated_checkout: Path,
+) -> None:
+    env, _, config, _ = make_isolated_env(tmp_path)
+    config.mkdir()
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    mkdir = bin_dir / "mkdir"
+    mkdir.write_text(
+        '#!/usr/bin/env bash\n'
+        'if [[ "${*: -1}" == "$PLUGIN_PARENT" ]]; then\n'
+        '  ln -s "$CHECKOUT" "$PLUGIN_PARENT"\n'
+        'else\n'
+        '  exec "$REAL_MKDIR" "$@"\n'
+        'fi\n',
+        encoding="utf-8",
+    )
+    mkdir.chmod(0o755)
+    env.update(
+        PATH=f"{bin_dir}:{env['PATH']}", REAL_MKDIR=shutil.which("mkdir"),
+        PLUGIN_PARENT=str(config / "plugins"), CHECKOUT=str(isolated_checkout),
+    )
+    result = subprocess.run(
+        [str(isolated_checkout / "scripts" / "install_local.sh"), "install"],
+        env=env, text=True, capture_output=True, timeout=15,
+    )
+    assert result.returncode != 0, result.stdout
+    assert "overlaps repository root" in result.stderr
+    assert not (isolated_checkout / "antigravity-codex-plugin").exists()
+
+
+@pytest.mark.parametrize(
+    ("failure", "existing_install"),
+    [
+        ("copy", True),
+        ("incomplete-copy", True),
+        ("link", True),
+        ("standalone-move", True),
+        ("manifest", True),
+        ("publish", True),
+        ("signal-after-publish", True),
+        ("publish", False),
+        ("signal-after-publish", False),
+    ],
+)
+def test_failed_install_restores_plugin_standalone_skills_and_backup_manifest(
+    tmp_path: Path, failure: str, existing_install: bool,
+) -> None:
+    env, _, config, cache = make_isolated_env(tmp_path)
+    plugin = config / "plugins" / "antigravity-codex-plugin"
+    roundtable = config / "skills" / "codex-roundtable"
+    delegate = config / "skills" / "codex-delegate"
+    if existing_install:
+        roundtable.mkdir(parents=True)
+        (roundtable / "SKILL.md").write_text("primary backup", encoding="utf-8")
+        initial = run_installer(["install", "--link"], env=env)
+        assert initial.returncode == 0, initial.stderr
+        (plugin / "local-only").write_text("old installation", encoding="utf-8")
+    roundtable.mkdir(parents=True)
+    (roundtable / "SKILL.md").write_text("standalone duplicate", encoding="utf-8")
+    delegate.symlink_to(tmp_path / "dangling-skill", target_is_directory=True)
+
+    backup = cache / "backup"
+    original_backup_entries = {path.relative_to(backup) for path in backup.rglob("*")}
+    original_backup_files = {
+        path: (backup / path).read_bytes()
+        for path in original_backup_entries if (backup / path).is_file()
+    }
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    marker = tmp_path / "fault-triggered"
+    for command in ("cat", "cp", "ln", "mv"):
+        wrapper = bin_dir / command
+        wrapper.write_text(
+            """#!/usr/bin/env bash
+set -euo pipefail
+command_name="${0##*/}"
+last_arg="${*: -1}"
+real_command="$(PATH="$ORIGINAL_PATH" command -v "$command_name")"
+if [[ ! -f "$FAULT_MARKER" ]]; then
+  case "$FAULT:$command_name" in
+    copy:cp|incomplete-copy:cp) [[ "$last_arg" == */skills ]] || exec "$real_command" "$@" ;;
+    link:ln) [[ "$last_arg" == */skills ]] || exec "$real_command" "$@" ;;
+    standalone-move:mv) [[ "$last_arg" == "$BACKUP_DELEGATE" ]] || exec "$real_command" "$@" ;;
+    manifest:cat) [[ "$last_arg" == */.meta.codex-delegate.json ]] || exec "$real_command" "$@" ;;
+    publish:mv|signal-after-publish:mv)
+      [[ "$last_arg" == "$PLUGIN_SLOT" ]] || exec "$real_command" "$@" ;;
+    *) exec "$real_command" "$@" ;;
+  esac
+  touch "$FAULT_MARKER"
+  if [[ "$FAULT" == incomplete-copy ]]; then
+    mkdir "$last_arg"
+    exit 0
+  fi
+  if [[ "$FAULT" == signal-after-publish ]]; then
+    "$real_command" "$@"
+    kill -TERM "$PPID"
+    exit 0
+  fi
+  echo "injected $FAULT failure" >&2
+  exit 42
+fi
+exec "$real_command" "$@"
+""",
+            encoding="utf-8",
+        )
+        wrapper.chmod(0o755)
+    env.update(
+        ORIGINAL_PATH=env["PATH"], PATH=f"{bin_dir}:{env['PATH']}",
+        FAULT=failure, FAULT_MARKER=str(marker), PLUGIN_SLOT=str(plugin),
+        BACKUP_DELEGATE=str(backup / "codex-delegate"),
+    )
+
+    result = run_installer(["install", "--link" if failure == "link" else "--copy"], env=env)
+    expected_code = {"signal-after-publish": 143, "incomplete-copy": 1}.get(failure, 42)
+    assert result.returncode == expected_code, result
+    assert marker.is_file()
+    assert "[OK] Installed" not in result.stdout
+    if existing_install:
+        assert {path.name for path in plugin.iterdir()} == EXPECTED_RUNTIME_ITEMS | {"local-only"}
+        assert (plugin / "local-only").read_text(encoding="utf-8") == "old installation"
+        for name in EXPECTED_RUNTIME_ITEMS:
+            assert (plugin / name).readlink() == REPO_ROOT / name
+    else:
+        assert not plugin.exists()
+        assert not backup.exists()
+    assert (roundtable / "SKILL.md").read_text(encoding="utf-8") == "standalone duplicate"
+    assert delegate.readlink() == tmp_path / "dangling-skill"
+    assert {path.relative_to(backup) for path in backup.rglob("*")} == original_backup_entries
+    for path, content in original_backup_files.items():
+        assert (backup / path).read_bytes() == content
+    assert set((config / "skills").iterdir()) == {roundtable, delegate}
+    assert list(plugin.parent.iterdir()) == ([plugin] if existing_install else [])
+
+    retry = run_installer(["install", "--copy"], env=env)
+    assert retry.returncode == 0, retry.stderr
+    assert not (plugin / "local-only").exists()
+    assert not (plugin / "skills").is_symlink()
+    assert not roundtable.exists()
+    assert not delegate.is_symlink()
+    manifest = json.loads((backup / "manifest.json").read_text(encoding="utf-8"))
+    assert set(manifest["skills"]) == {"codex-roundtable", "codex-delegate"}
+    assert list(plugin.parent.iterdir()) == [plugin]
+
+
 def test_install_and_uninstall_backup_and_restore_both_standalone_skills_and_escape_tabs_cr(
     tmp_path: Path,
 ) -> None:
@@ -553,6 +737,306 @@ def test_link_mode_switching_broken_copy_detection_and_flag_validation(tmp_path:
     assert st_relink["installed"] is True
     assert st_relink["install_mode"] == "link"
     assert (REPO_ROOT / "skills" / "codex-delegate" / "scripts" / "codex_run.py").is_file()
+
+
+def test_guard_refuses_overlap_through_symlink_with_trailing_newline(tmp_path: Path) -> None:
+    # 1. Symlink to config dir ending with newline + nested repo
+    real_root = tmp_path / "cfg-nl\n"
+    nested_repo = real_root / "plugins" / "antigravity-codex-plugin" / "nested-repo"
+    nested_repo.mkdir(parents=True)
+    for item in ("plugin.json", "README.md", "assets", "rules", "skills", "scripts"):
+        src = REPO_ROOT / item
+        dst = nested_repo / item
+        if src.is_dir():
+            shutil.copytree(src, dst)
+        else:
+            shutil.copy2(src, dst)
+    (nested_repo / ".git").mkdir()
+    (nested_repo / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+
+    cfg_link = tmp_path / "config-link"
+    cfg_link.symlink_to(real_root)
+    env = {
+        "HOME": str(tmp_path / "home"),
+        "GEMINI_CONFIG_DIR": str(cfg_link),
+        "CODEX_DELEGATE_CACHE_DIR": str(tmp_path / "cache"),
+        "PATH": os.environ.get("PATH", ""),
+    }
+    nested_installer = nested_repo / "scripts" / "install_local.sh"
+    for subcmd in ("install", "uninstall"):
+        res = subprocess.run(
+            [str(nested_installer), subcmd],
+            cwd=str(nested_repo),
+            env=env,
+            text=True,
+            capture_output=True,
+            timeout=30,
+        )
+        assert res.returncode != 0, f"{subcmd} must refuse trailing-newline symlink overlap"
+        assert "overlaps repository root" in res.stderr
+        assert (nested_repo / "plugin.json").is_file()
+
+    # 2. Checkout directory name itself ending in trailing newline preserves REPO_ROOT accurately
+    nl_repo = tmp_path / "checkout-nl\n"
+    nl_repo.mkdir()
+    for item in ("plugin.json", "README.md", "assets", "rules", "skills", "scripts"):
+        src = REPO_ROOT / item
+        dst = nl_repo / item
+        if src.is_dir():
+            shutil.copytree(src, dst)
+        else:
+            shutil.copy2(src, dst)
+    nl_env = {
+        "HOME": str(tmp_path / "home2"),
+        "GEMINI_CONFIG_DIR": str(tmp_path / "cfg2"),
+        "CODEX_DELEGATE_CACHE_DIR": str(tmp_path / "cache2"),
+        "PATH": os.environ.get("PATH", ""),
+    }
+    res_nl = subprocess.run(
+        [str(nl_repo / "scripts" / "install_local.sh"), "install"],
+        cwd=str(nl_repo),
+        env=nl_env,
+        text=True,
+        capture_output=True,
+        timeout=30,
+    )
+    assert res_nl.returncode == 0, res_nl.stderr
+    assert (tmp_path / "cfg2" / "plugins" / "antigravity-codex-plugin" / "plugin.json").is_file()
+
+
+def test_uninstall_respects_active_install_lock(tmp_path: Path) -> None:
+    import fcntl
+
+    env, _, config, cache = make_isolated_env(tmp_path)
+    standalone = config / "skills" / "codex-roundtable"
+    standalone.mkdir(parents=True)
+    (standalone / "SKILL.md").write_text("my standalone", encoding="utf-8")
+    assert run_installer(["install"], env=env).returncode == 0
+
+    plugin_parent = config / "plugins"
+    lock_dir = plugin_parent / ".antigravity-codex-plugin.install.lock"
+    lock_dir.mkdir()
+    (lock_dir / "owner.pid").write_text(f"{os.getpid()}\n", encoding="utf-8")
+    with (lock_dir / "flock").open("a+", encoding="utf-8") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        # Also test invoking from a symlink alias
+        cfg_alias = tmp_path / "cfg-alias"
+        cfg_alias.symlink_to(config)
+        alias_env = dict(env, GEMINI_CONFIG_DIR=str(cfg_alias))
+        res = run_installer(["uninstall"], env=alias_env)
+        assert res.returncode != 0
+        assert "Could not acquire installation lock" in res.stderr
+        assert (plugin_parent / "antigravity-codex-plugin" / "plugin.json").is_file()
+        assert not standalone.exists()
+        assert (cache / "backup" / "codex-roundtable" / "SKILL.md").is_file()
+
+    # Refuses a symlink placed at the lock path without truncating its target!
+    shutil.rmtree(lock_dir)
+    innocent = tmp_path / "innocent.txt"
+    innocent.write_text("do not truncate me", encoding="utf-8")
+    lock_dir.symlink_to(innocent)
+    res_sym = run_installer(["uninstall"], env=env)
+    assert res_sym.returncode != 0
+    assert innocent.read_text(encoding="utf-8") == "do not truncate me"
+    lock_dir.unlink()
+
+    # Real concurrent install holds .install.lock AFTER recovery scan and blocks a second installer/uninstaller!
+    bin_dir = tmp_path / "hold-bin"
+    bin_dir.mkdir()
+    started_flag = tmp_path / "install1-in-critical-section"
+    release_flag = tmp_path / "install1-release"
+    cp_wrap = bin_dir / "cp"
+    cp_wrap.write_text(
+        """#!/usr/bin/env bash
+set -euo pipefail
+real_cp="$(PATH="$ORIGINAL_PATH" command -v cp)"
+if [[ "${*: -1}" == */skills && ! -f "$HOLD_STARTED" ]]; then
+  : > "$HOLD_STARTED"
+  for _ in $(seq 1 100); do
+    [[ -f "$HOLD_RELEASE" ]] && break
+    sleep 0.05
+  done
+fi
+exec "$real_cp" "$@"
+""",
+        encoding="utf-8",
+    )
+    cp_wrap.chmod(0o755)
+    hold_env = dict(
+        env,
+        ORIGINAL_PATH=env["PATH"],
+        PATH=f"{bin_dir}:{env['PATH']}",
+        HOLD_STARTED=str(started_flag),
+        HOLD_RELEASE=str(release_flag),
+    )
+    proc = subprocess.Popen(
+        [str(INSTALL_SCRIPT), "install"],
+        cwd=str(REPO_ROOT),
+        env=hold_env,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        for _ in range(100):
+            if started_flag.is_file():
+                break
+            import time
+            time.sleep(0.05)
+        assert started_flag.is_file(), "install 1 did not reach staging critical section"
+        assert lock_dir.is_dir(), ".install.lock must survive recover_abandoned_transactions!"
+        res_race = run_installer(["install"], env=env)
+        assert res_race.returncode != 0
+        assert "Could not acquire installation lock" in res_race.stderr
+    finally:
+        release_flag.write_text("go\n", encoding="utf-8")
+        out1, err1 = proc.communicate(timeout=30)
+    assert proc.returncode == 0, err1
+
+    # Shared cache between two different config roots: Config B uninstall does NOT steal Config A's backup,
+    # and if .backup.lock is held, Config B uninstall fails BEFORE removing Config B's plugin!
+    config_b = tmp_path / "config-b"
+    env_b = dict(env, GEMINI_CONFIG_DIR=str(config_b))
+    assert run_installer(["install"], env=env_b).returncode == 0
+    backup_lock = cache / "backup" / ".antigravity-codex-plugin.backup.lock"
+    backup_lock.mkdir()
+    (backup_lock / "owner.pid").write_text(f"{os.getpid()}\n", encoding="utf-8")
+    with (backup_lock / "flock").open("a+", encoding="utf-8") as blf:
+        fcntl.flock(blf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        res_b_busy = run_installer(["uninstall"], env=env_b)
+        assert res_b_busy.returncode != 0
+        assert (config_b / "plugins" / "antigravity-codex-plugin" / "plugin.json").is_file()
+    shutil.rmtree(backup_lock)
+
+    res_b_un = run_installer(["uninstall"], env=env_b)
+    assert res_b_un.returncode == 0, res_b_un.stderr
+    assert not (config_b / "skills" / "codex-roundtable").exists()
+    assert (cache / "backup" / "codex-roundtable" / "SKILL.md").read_text(encoding="utf-8") == "my standalone"
+
+
+def test_install_and_uninstall_recover_from_sigkill_abandoned_lock(tmp_path: Path) -> None:
+    env, _, config, cache = make_isolated_env(tmp_path)
+    plugin_dir = config / "plugins" / "antigravity-codex-plugin"
+    standalone = config / "skills" / "codex-roundtable"
+    standalone.mkdir(parents=True)
+    (standalone / "SKILL.md").write_text("original standalone", encoding="utf-8")
+    assert run_installer(["install"], env=env).returncode == 0
+    (plugin_dir / "marker.txt").write_text("prior install", encoding="utf-8")
+
+    # Simulate a SIGKILL crash right after moving PLUGIN_DIR -> previous and before publish,
+    # INCLUDING an abandoned standalone skill backup + retry with a DIFFERENT cache dir!
+    plugin_parent = config / "plugins"
+    backup_root = cache / "backup"
+    stale_dir = plugin_parent / ".antigravity-codex-plugin.tx.DEAD01"
+    stale_dir.mkdir()
+    (stale_dir / "owner.pid").write_text("999999\n", encoding="utf-8")
+    staged_dir = stale_dir / "staged"
+    staged_dir.mkdir()
+    (staged_dir / "incomplete").write_text("partial", encoding="utf-8")
+    shutil.move(str(plugin_dir), str(stale_dir / "previous"))
+
+    # Simulate an abandoned cross-fs rollback that already restored held but left orphan backup copy!
+    orphan_backup_stage = backup_root / ".antigravity-codex-plugin.backup.DEAD01"
+    orphan_backup_stage.mkdir(parents=True)
+    orphan_hold = (config / "skills") / ".antigravity-codex-plugin.hold.DEAD01"
+    orphan_hold.mkdir(parents=True)
+    (orphan_backup_stage / "mode.codex-delegate").write_text("cross_fs\n", encoding="utf-8")
+    (orphan_backup_stage / "destination.codex-delegate").write_text("codex-delegate\n", encoding="utf-8")
+    (backup_root / "codex-delegate").mkdir(parents=True)
+    (backup_root / "codex-delegate" / "SKILL.md").write_text("orphan copy", encoding="utf-8")
+
+    (stale_dir / "state.nul").write_bytes(
+        f"{backup_root.resolve()}\0{(config / 'skills').resolve()}\0{orphan_backup_stage.name}\0{orphan_hold.name}\0false\0false\0".encode("utf-8")
+    )
+    assert not plugin_dir.exists()
+
+    # Retry uninstall using a DIFFERENT cache dir — must recover previous plugin (with marker!) and remove
+    # the orphan backup from the ORIGINAL backup_root without touching the new cache dir!
+    other_cache = tmp_path / "other-cache"
+    res_un = run_installer(["uninstall"], env=dict(env, CODEX_DELEGATE_CACHE_DIR=str(other_cache)))
+    assert res_un.returncode == 0, res_un.stderr
+    assert not stale_dir.exists()
+    assert not orphan_backup_stage.exists()
+    assert not orphan_hold.exists()
+    assert not (backup_root / "codex-delegate").exists()
+    assert not other_cache.exists()
+    assert (backup_root / "codex-roundtable" / "SKILL.md").is_file()
+
+    # Also test recovering previous plugin cleanly on subsequent install (preserving original state before swap)
+    assert run_installer(["install"], env=env).returncode == 0
+    assert (plugin_dir / "plugin.json").is_file()
+
+    # Cross-fs recovery when backup volume is missing/unmounted MUST restore held original and NEVER delete it!
+    stale_unmounted = plugin_parent / ".antigravity-codex-plugin.tx.UNMNT1"
+    stale_unmounted.mkdir()
+    held_dir = (config / "skills") / ".antigravity-codex-plugin.hold.UNMNT1"
+    held_skill = held_dir / "codex-delegate"
+    held_skill.mkdir(parents=True)
+    (held_skill / "SKILL.md").write_text("only original copy", encoding="utf-8")
+    missing_backup_root = tmp_path / "unmounted-drive" / "backup"
+    (stale_unmounted / "state.nul").write_bytes(
+        f"{missing_backup_root}\0{(config / 'skills').resolve()}\0.antigravity-codex-plugin.backup.UNMNT1\0{held_dir.name}\0false\0false\0".encode("utf-8")
+    )
+    res_unmnt = run_installer(["install"], env=env)
+    assert res_unmnt.returncode != 0
+    assert (config / "skills" / "codex-delegate" / "SKILL.md").read_text(encoding="utf-8") == "only original copy"
+    assert stale_unmounted.exists()
+
+
+def test_same_fs_backup_preserves_hardlinks_and_cross_fs_fallback_restores_on_copy_failure(
+    tmp_path: Path,
+) -> None:
+    env, _, config, cache = make_isolated_env(tmp_path)
+    standalone = config / "skills" / "codex-roundtable"
+    standalone.mkdir(parents=True)
+    file_a = standalone / "a.txt"
+    file_b = standalone / "b.txt"
+    file_a.write_text("shared inode data", encoding="utf-8")
+    os.link(file_a, file_b)
+    orig_ino = file_a.stat().st_ino
+    assert file_b.stat().st_ino == orig_ino
+
+    assert run_installer(["install"], env=env).returncode == 0
+    assert run_installer(["uninstall"], env=env).returncode == 0
+    assert file_a.stat().st_ino == orig_ino
+    assert file_b.stat().st_ino == orig_ino
+
+    # Simulate cross-filesystem backup (ln probe fails) + cp failure mid-backup -> restores original intact
+    bin_dir = tmp_path / "cross-bin"
+    bin_dir.mkdir()
+    ln_wrap = bin_dir / "ln"
+    ln_wrap.write_text(
+        """#!/usr/bin/env bash
+set -euo pipefail
+real_ln="$(PATH="$ORIGINAL_PATH" command -v ln)"
+if [[ "${*: -1}" == */.fsprobe ]]; then
+  exit 1
+fi
+exec "$real_ln" "$@"
+""",
+        encoding="utf-8",
+    )
+    ln_wrap.chmod(0o755)
+    cp_wrap = bin_dir / "cp"
+    cp_wrap.write_text(
+        """#!/usr/bin/env bash
+set -euo pipefail
+real_cp="$(PATH="$ORIGINAL_PATH" command -v cp)"
+if [[ "${*: -1}" == */copy.codex-roundtable ]]; then
+  echo "simulated EXDEV copy failure" >&2
+  exit 43
+fi
+exec "$real_cp" "$@"
+""",
+        encoding="utf-8",
+    )
+    cp_wrap.chmod(0o755)
+    cross_env = dict(env, ORIGINAL_PATH=env["PATH"], PATH=f"{bin_dir}:{env['PATH']}")
+    res = run_installer(["install"], env=cross_env)
+    assert res.returncode == 43
+    assert file_a.is_file() and file_a.stat().st_ino == orig_ino
+    assert file_b.is_file() and file_b.stat().st_ino == orig_ino
+    assert not (cache / "backup").exists()
 
 
 

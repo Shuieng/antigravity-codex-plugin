@@ -4,6 +4,19 @@ All notable changes to `antigravity-codex-plugin` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-02
+
+### Fixed
+- **Worktree Locking & Metadata Concurrency (`codex_run.py`)**: Held exclusive worktree locks continuously through status re-verification and removal (preserving lock-file inodes), acquired shared locks prior to `git worktree add`, rejected symlinked `<cache>/worktrees` and `<cache>/runs` directories, rolled back newly created worktrees on initialization errors, and unified all `meta.json` mutations onto locked read-modify-write (`update_run_meta_atomic`).
+- **Process-Group Cleanup & Non-UTF-8 `/proc` Resilience (`codex_run.py`)**: Reaped surviving grandchild process-group members after child-leader exit, marked incomplete log drains with explicit warnings and `partial_output=true`, and decoded `/proc/*/stat` with `errors="replace"` so non-UTF-8 process names cannot abort completion.
+- **Strict TOML `-c/--config` Validation (`codex_run.py`)**: Added fail-closed TOML key/escape decoding (`\uXXXX`, `\UXXXXXXXX`, quoted dotted keys, recursive inline tables/arrays, multiline string values, and array comments) in Python 3.9+ stdlib.
+- **Roundtable Locking, Rotation, RPC Fallback & Generation Guard (`roundtable_ctl.py`)**: Protected `init` under `.ledger.lock`, decoupled `context_utilization` (≥ 70%) rotation checks from `--token-threshold`, caught `http.client.HTTPException` / `IncompleteRead` on both normal and `HTTPError` RPC bodies, and added `ledger_generation` + `--expected-generation` guards on `show` and `resolve` to block stale Conversations from rebinding or resolving reset ledgers.
+- **Transactional Local Installer & Path Hardening (`scripts/install_local.sh`)**: Preserved trailing newlines across `REPO_ROOT` and path canonicalization, normalized `.` / `..` across non-existent path components before overlap guards, unified `install` and `uninstall` onto an atomic directory lock (`.install.lock/` with kernel `flock` and `.backup.lock` isolation), switched to staged transactional installs with `committed` truth markers and crash recovery, and preserved hardlinks/xattrs on same-filesystem standalone skill backups.
+
+### Changed
+- **Streaming Event Parsing & Private Cache Permissions**: Switched `codex_run.py` to single-pass streaming event parsing (`EventStreamAccumulator`) with a 64 KiB in-memory stderr tail and `io.StringIO` line splitting parity (`U+2028`/`U+2029` safe); tightened newly created cache directories and sensitive files to `0700`/`0600` (`O_NOFOLLOW`) without mutating pre-existing shared cache roots.
+- **Test Coverage & Strict CLI Stub**: Upgraded the fake Codex CLI stub in `tests/test_codex_run.py` to validate subcommand grammar and option legality (and guarded upstream `review --title` requiring `--commit`), expanding the automated test suite from 53 to 100 passing tests.
+
 ## [0.2.0] - 2026-12-01
 
 ### Added
@@ -26,5 +39,6 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Evidence-gated `codex-roundtable` controller (`roundtable_ctl.py`) with Three-Bucket `Roundtable Ledger`, context/token thread rotation checks, dedicated roundtable `Conversation` spawning, and `Resolution Brief` generation.
 - Local installer (`scripts/install_local.sh`) supporting clean runtime copies, `--link` developer mode, status checks, and backup/restore rollback.
 
+[0.2.1]: https://github.com/yss-off/antigravity-codex-plugin/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/yss-off/antigravity-codex-plugin/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/yss-off/antigravity-codex-plugin/releases/tag/v0.1.0

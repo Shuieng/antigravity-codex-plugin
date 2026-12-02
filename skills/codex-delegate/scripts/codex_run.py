@@ -10,6 +10,7 @@ try:
     import fcntl
 except ImportError:  # pragma: no cover - non-POSIX fallback
     fcntl = None  # type: ignore[assignment]
+import io
 import json
 import math
 import os
@@ -23,12 +24,14 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 import urllib.parse
 import uuid
 from xml.sax.saxutils import escape as xml_escape, quoteattr as xml_quoteattr
 
 ANSI_ESCAPE_RE = re.compile(r"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
+ANSI_PREFIX_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*)?")
+STDERR_TAIL_BYTES = 64 * 1024
 CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 DEFAULT_MAX_INLINE_BYTES = 8192
 DEFAULT_CACHE_MAX_AGE_DAYS = 14.0
@@ -438,10 +441,48 @@ def resolve_cache_dir(cli_cache_dir: Optional[str], home: Path) -> Path:
     return expand_path(raw, home)
 
 
+def ensure_cache_root(path: Path) -> None:
+    try:
+        path.mkdir(mode=0o700, parents=True, exist_ok=False)
+    except FileExistsError:
+        return
+    path.chmod(0o700)
+
+
+def ensure_private_directory(path: Path) -> None:
+    if path.is_symlink():
+        raise ValueError(f"Refusing to traverse symlinked cache directory: {path}")
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path.chmod(0o700)
+
+
+def open_private_text(path: Path, mode: str):
+    def private_opener(name: str, flags: int) -> int:
+        fd = os.open(name, flags | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+        except OSError:
+            os.close(fd)
+            raise
+        return fd
+
+    return open(path, mode, encoding="utf-8", opener=private_opener)
+
+
+def write_private_text(path: Path, text: str) -> None:
+    with open_private_text(path, "w") as stream:
+        stream.write(text)
+
+
 def write_json_atomic(path: Path, data: Dict[str, Any]) -> None:
     tmp = path.parent / f".{path.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}"
-    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+    stream = open_private_text(tmp, "x")
+    try:
+        with stream:
+            stream.write(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def is_pid_alive(pid: int) -> bool:
@@ -456,7 +497,7 @@ def is_pid_alive(pid: int) -> bool:
     stat_file = Path(f"/proc/{pid}/stat")
     if stat_file.is_file():
         try:
-            stat_text = stat_file.read_text(encoding="utf-8")
+            stat_text = stat_file.read_text(encoding="utf-8", errors="replace")
             rparen = stat_text.rfind(")")
             if rparen != -1:
                 rest = stat_text[rparen + 1 :].split()
@@ -473,7 +514,7 @@ def get_process_start_id(pid: int) -> Optional[str]:
     stat_file = Path(f"/proc/{pid}/stat")
     if stat_file.is_file():
         try:
-            stat_text = stat_file.read_text(encoding="utf-8")
+            stat_text = stat_file.read_text(encoding="utf-8", errors="replace")
             rparen = stat_text.rfind(")")
             if rparen != -1:
                 rest = stat_text[rparen + 1 :].split()
@@ -598,53 +639,53 @@ def extract_text_from_item(item: Dict[str, Any]) -> Optional[str]:
     return None
 
 
-def parse_events_jsonl(raw_jsonl: str) -> Dict[str, Any]:
-    thread_id: Optional[str] = None
-    agent_messages: List[str] = []
-    usage_totals: Dict[str, int] = {}
-    has_usage = False
-    turn_completed = False
-    errors: List[str] = []
-    warnings: List[str] = []
-    plain_lines: List[str] = []
+class EventStreamAccumulator:
+    def __init__(self, *, retain_history: bool = True) -> None:
+        self.retain_history = retain_history
+        self.thread_id: Optional[str] = None
+        self.last_message: Optional[str] = None
+        self.agent_messages: List[str] = []
+        self.usage_totals: Dict[str, int] = {}
+        self.turn_completed = False
+        self.errors: List[str] = []
+        self.warnings: List[str] = []
+        self.plain_lines: List[str] = []
+        self.progress: Dict[str, Any] = {
+            "completed_commands": 0,
+            "agent_messages": 0,
+            "last_event_at": None,
+            "last_message_preview": None,
+        }
 
-    for raw_line in raw_jsonl.splitlines():
+    def feed_line(self, raw_line: str) -> bool:
+        """Consume an event and report whether live progress changed."""
         line = raw_line.strip()
         if not line:
-            continue
+            return False
         try:
-            ev = json.loads(line)
+            event = json.loads(line)
         except json.JSONDecodeError:
-            plain_lines.append(raw_line)
-            continue
-        if not isinstance(ev, dict):
-            continue
+            if self.retain_history:
+                self.plain_lines.append(raw_line.rstrip("\r\n"))
+            return False
+        if not isinstance(event, dict):
+            return False
 
-        ev_type = ev.get("type", "")
-        if ev_type == "thread.started":
-            tid = ev.get("thread_id") or ev.get("session_id")
-            if isinstance(tid, str) and tid:
-                thread_id = tid
-        elif ev_type == "item.completed":
-            item = ev.get("item")
+        event_type = event.get("type", "")
+        changed = False
+        if event_type == "thread.started":
+            tid = event.get("thread_id") or event.get("session_id")
+            if isinstance(tid, str) and tid and tid != self.thread_id:
+                self.thread_id = tid
+                changed = True
+        elif event_type == "item.completed":
+            item = event.get("item")
             if isinstance(item, dict):
-                itype = item.get("type", "")
-                if itype in ("agent_message", "assistant_message", "message"):
-                    msg = extract_text_from_item(item)
-                    if msg:
-                        agent_messages.append(msg)
-                elif itype == "error":
-                    msg = item.get("message")
-                    if isinstance(msg, str) and msg.strip():
-                        warnings.append(msg.strip())
-                    else:
-                        fallback_msg = extract_text_from_item(item)
-                        if fallback_msg:
-                            warnings.append(fallback_msg)
-        elif ev_type == "turn.completed":
-            turn_completed = True
-            u = ev.get("usage")
-            if isinstance(u, dict):
+                changed = self._complete_item(item)
+        elif event_type == "turn.completed":
+            self.turn_completed = True
+            usage = event.get("usage")
+            if isinstance(usage, dict):
                 for key in (
                     "input_tokens",
                     "cached_input_tokens",
@@ -652,33 +693,68 @@ def parse_events_jsonl(raw_jsonl: str) -> Dict[str, Any]:
                     "output_tokens",
                     "reasoning_output_tokens",
                 ):
-                    val = u.get(key)
+                    val = usage.get(key)
                     if isinstance(val, int) and not isinstance(val, bool):
-                        usage_totals[key] = usage_totals.get(key, 0) + val
-                        has_usage = True
-        elif ev_type in ("error", "turn.failed"):
-            err_obj = ev.get("error")
-            if isinstance(err_obj, dict) and isinstance(err_obj.get("message"), str):
-                errors.append(err_obj["message"])
-            elif isinstance(ev.get("message"), str):
-                errors.append(ev["message"])
-            elif isinstance(err_obj, str):
-                errors.append(err_obj)
+                        self.usage_totals[key] = self.usage_totals.get(key, 0) + val
+        elif event_type in ("error", "turn.failed"):
+            error = event.get("error")
+            if isinstance(error, dict) and isinstance(error.get("message"), str):
+                self.errors.append(error["message"])
+            elif isinstance(event.get("message"), str):
+                self.errors.append(event["message"])
+            elif isinstance(error, str):
+                self.errors.append(error)
 
-    net_new_input: Optional[int] = None
-    if has_usage and "input_tokens" in usage_totals:
-        net_new_input = max(0, usage_totals["input_tokens"] - usage_totals.get("cached_input_tokens", 0))
+        if changed:
+            self.progress["last_event_at"] = utc_now_iso()
+        return changed
 
-    return {
-        "thread_id": thread_id,
-        "agent_messages": agent_messages,
-        "token_usage": usage_totals if has_usage else None,
-        "net_new_input_tokens": net_new_input,
-        "turn_completed": turn_completed,
-        "errors": errors,
-        "warnings": warnings,
-        "plain_text": "\n".join(plain_lines).strip(),
-    }
+    def _complete_item(self, item: Dict[str, Any]) -> bool:
+        item_type = item.get("type", "")
+        if item_type == "command_execution":
+            self.progress["completed_commands"] += 1
+            return True
+        if item_type in ("agent_message", "assistant_message", "message"):
+            message = extract_text_from_item(item)
+            if message:
+                if self.retain_history:
+                    self.agent_messages.append(message)
+                self.last_message = message
+                self.progress["agent_messages"] += 1
+                self.progress["last_message_preview"] = message.strip()[:160]
+                return True
+        elif item_type == "error":
+            message = item.get("message")
+            warning = message.strip() if isinstance(message, str) and message.strip() else extract_text_from_item(item)
+            if warning:
+                self.warnings.append(warning)
+        return False
+
+    def result(self) -> Dict[str, Any]:
+        net_new_input = None
+        if "input_tokens" in self.usage_totals:
+            net_new_input = max(0, self.usage_totals["input_tokens"] - self.usage_totals.get("cached_input_tokens", 0))
+
+        messages = self.agent_messages
+        if not self.retain_history and self.last_message is not None:
+            messages = [self.last_message]
+        return {
+            "thread_id": self.thread_id,
+            "agent_messages": list(messages),
+            "token_usage": dict(self.usage_totals) or None,
+            "net_new_input_tokens": net_new_input,
+            "turn_completed": self.turn_completed,
+            "errors": list(self.errors),
+            "warnings": list(self.warnings),
+            "plain_text": "\n".join(self.plain_lines).strip(),
+        }
+
+
+def parse_events_jsonl(raw_jsonl: str) -> Dict[str, Any]:
+    accumulator = EventStreamAccumulator()
+    for line in io.StringIO(raw_jsonl):
+        accumulator.feed_line(line)
+    return accumulator.result()
 
 
 def read_rollout_context_usage(home: Path, thread_id: Optional[str]) -> Optional[Dict[str, Any]]:
@@ -918,6 +994,8 @@ def resolve_review_request(
     diff_flag_count = int(uncommitted) + int(bool(base_ref)) + int(bool(commit_sha))
 
     if sub == "review":
+        if title_str is not None and commit_sha is None:
+            raise ValueError("--title requires --commit for review.")
         total_targets = diff_flag_count + int(optional_prompt is not None)
         if total_targets > 1:
             raise ValueError(
@@ -1237,15 +1315,17 @@ def infer_source_repo_from_worktree(wt_path: Path) -> Optional[str]:
 
 
 def is_managed_worktree_path(wt_raw: str, worktrees_root: Path) -> bool:
+    if worktrees_root.is_symlink():
+        return False
+    cache_resolved = worktrees_root.parent.resolve()
     wt_root_resolved = worktrees_root.resolve()
-    wt_resolved = Path(wt_raw).resolve()
-    wt_abs = Path(os.path.abspath(wt_raw))
-    return (
-        wt_resolved != wt_root_resolved
-        and wt_resolved.is_relative_to(wt_root_resolved)
-        and wt_abs != wt_root_resolved
-        and wt_abs.is_relative_to(wt_root_resolved)
-    )
+    if wt_root_resolved.parent != cache_resolved:
+        return False
+    wt_path = Path(wt_raw)
+    if wt_path.is_symlink():
+        return False
+    wt_resolved = wt_path.resolve()
+    return wt_resolved != wt_root_resolved and wt_resolved.parent == wt_root_resolved
 
 
 def is_registered_git_worktree(src_root: str, wt_resolved: Path) -> bool:
@@ -1294,55 +1374,44 @@ def remove_managed_worktree(
 
     if os.path.exists(wt_raw) or os.path.islink(wt_raw):
         return f"Failed to remove worktree directory: {wt_raw}"
-    try:
-        (_worktree_lock_path(worktrees_root, wt_resolved)).unlink(missing_ok=True)
-    except OSError:
-        pass
     return None
 
 
 def _worktree_lock_path(worktrees_root: Path, wt_path: Path) -> Path:
     locks_dir = worktrees_root.parent / "locks"
-    locks_dir.mkdir(parents=True, exist_ok=True)
+    ensure_cache_root(worktrees_root.parent)
+    ensure_private_directory(locks_dir)
     return locks_dir / f"{wt_path.name}.lock"
 
 
 @contextlib.contextmanager
 def hold_worktree_shared_lock(wt_raw: Optional[str], worktrees_root: Path):
-    if not wt_raw or fcntl is None or not is_managed_worktree_path(wt_raw, worktrees_root):
+    if not wt_raw or not is_managed_worktree_path(wt_raw, worktrees_root):
         yield
         return
-    worktrees_root.mkdir(parents=True, exist_ok=True)
+    if fcntl is None:
+        raise OSError("Worktree locking is unavailable.")
     lpath = _worktree_lock_path(worktrees_root, Path(wt_raw).resolve())
-    lf = lpath.open("a+", encoding="utf-8")
-    try:
+    with open_private_text(lpath, "a+") as lf:
         fcntl.flock(lf.fileno(), fcntl.LOCK_SH)
         yield
-    finally:
-        try:
-            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
-        except OSError:
-            pass
-        lf.close()
 
 
-def is_worktree_locked_by_runner(wt_raw: str, worktrees_root: Path) -> bool:
-    if fcntl is None or not is_managed_worktree_path(wt_raw, worktrees_root):
-        return False
+@contextlib.contextmanager
+def try_acquire_worktree_exclusive_lock(wt_raw: str, worktrees_root: Path):
+    if not is_managed_worktree_path(wt_raw, worktrees_root):
+        yield True  # Removal will reject this path without touching it.
+        return
+    if fcntl is None:
+        raise OSError("Worktree locking is unavailable.")
     lpath = _worktree_lock_path(worktrees_root, Path(wt_raw).resolve())
-    if not lpath.exists():
-        return False
-    try:
-        with lpath.open("a+", encoding="utf-8") as lf:
-            try:
-                fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                return True
-            else:
-                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
-                return False
-    except OSError:
-        return False
+    with open_private_text(lpath, "a+") as lf:
+        try:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+        else:
+            yield True
 
 
 def resolve_latest_cached_thread_id(runs_dir: Path, *, requested_cwd: Optional[str] = None) -> Optional[str]:
@@ -1545,6 +1614,7 @@ def prepare_workspace_and_sandbox(
     cwd_arg: Optional[str],
     target_cwd: str,
     target_thread: Optional[str],
+    lock_stack: Optional[contextlib.ExitStack] = None,
 ) -> Dict[str, Any]:
     want_write = bool(getattr(args, "write", False))
     in_place = bool(getattr(args, "in_place", False))
@@ -1619,7 +1689,16 @@ def prepare_workspace_and_sandbox(
     rel_sub = req_resolved.relative_to(src_root_path) if req_resolved.is_relative_to(src_root_path) else Path(".")
 
     wt_path = cache_root / "worktrees" / run_id
-    wt_path.parent.mkdir(parents=True, exist_ok=True)
+    ensure_cache_root(cache_root)
+    if wt_path.parent.is_symlink():
+        raise ValueError(f"Refusing to create worktree inside symlinked directory: {wt_path.parent}")
+    ensure_private_directory(wt_path.parent)
+    if not is_managed_worktree_path(str(wt_path), wt_path.parent):
+        raise ValueError(f"Refusing to create worktree outside managed cache boundary: {wt_path}")
+    lock_held = False
+    if lock_stack is not None:
+        lock_stack.enter_context(hold_worktree_shared_lock(str(wt_path), wt_path.parent))
+        lock_held = True
     branch_name: Optional[str] = f"codex-delegate/{run_id}"
 
     add_res = run_git(["worktree", "add", "-b", branch_name, str(wt_path), "HEAD"], cwd=str(src_root_path))
@@ -1644,6 +1723,7 @@ def prepare_workspace_and_sandbox(
         "worktree_branch": branch_name,
         "source_repo_root": str(src_root_path),
         "worktree_reused": False,
+        "worktree_lock_held": lock_held,
         "auto_skip_git": False,
     }
 
@@ -1675,141 +1755,213 @@ def should_disable_memories(args: argparse.Namespace) -> bool:
     return False
 
 
-def _split_toml_key_and_value(raw: str) -> Tuple[List[str], str]:
-    quote: Optional[str] = None
-    escaped = False
-    eq_idx = -1
-    for idx, ch in enumerate(raw):
-        if escaped:
-            escaped = False
-            continue
-        if quote is not None:
-            if quote == '"' and ch == "\\":
-                escaped = True
-            elif ch == quote:
-                quote = None
-            continue
-        if ch in ('"', "'"):
-            quote = ch
-        elif ch == "=":
-            eq_idx = idx
-            break
+class ConfigOverrideScanner:
+    """Scan one CLI key=value override and collect keys at every nesting level."""
 
-    if quote is not None or eq_idx == -1:
-        raise ValueError(f"Invalid -c/--config override (expected key=value): {raw!r}")
+    BARE_KEY = re.compile(r"[A-Za-z0-9_-]+")
+    # Codex also accepts bare strings such as inherit=all.
+    BARE_VALUE = re.compile(r"[A-Za-z0-9_+./:-]+")
+    ESCAPES = {"b": "\b", "t": "\t", "n": "\n", "f": "\f", "r": "\r", '"': '"', "\\": "\\"}
 
-    lhs = raw[:eq_idx].strip()
-    rhs = raw[eq_idx + 1 :].strip()
-    if not lhs:
-        raise ValueError(f"Invalid -c/--config override with empty key: {raw!r}")
+    def __init__(self, text: str) -> None:
+        self.text = text
+        self.pos = 0
+        self.keys: List[str] = []
 
-    segments: List[str] = []
-    buf: List[str] = []
-    q: Optional[str] = None
-    esc = False
-    for ch in lhs:
-        if esc:
-            buf.append(ch)
-            esc = False
-            continue
-        if q is not None:
-            if q == '"' and ch == "\\":
-                esc = True
-            elif ch == q:
-                q = None
+    def invalid(self) -> ValueError:
+        return ValueError(f"Invalid -c/--config override near character {self.pos + 1} (expected key=value).")
+
+    def peek(self) -> str:
+        while self.pos < len(self.text) and self.text[self.pos] in " \t":
+            self.pos += 1
+        return self.text[self.pos:self.pos + 1]
+
+    def take(self, token: str) -> bool:
+        if self.peek() != token:
+            return False
+        self.pos += 1
+        return True
+
+    def match(self, pattern: re.Pattern) -> str:
+        match = pattern.match(self.text, self.pos)
+        if match is None:
+            raise self.invalid()
+        self.pos = match.end()
+        return match.group()
+
+    def _decode_basic_escape(self, *, allow_line_ending: bool = False) -> str:
+        escape = self.text[self.pos:self.pos + 1]
+        self.pos += 1
+        if escape in self.ESCAPES:
+            return self.ESCAPES[escape]
+        if escape in ("u", "U"):
+            width = 4 if escape == "u" else 8
+            digits = self.text[self.pos:self.pos + width]
+            if len(digits) != width or re.fullmatch(r"[0-9a-fA-F]+", digits) is None:
+                raise self.invalid()
+            codepoint = int(digits, 16)
+            if codepoint > 0x10FFFF or 0xD800 <= codepoint <= 0xDFFF:
+                raise self.invalid()
+            self.pos += width
+            return chr(codepoint)
+        if allow_line_ending and escape in (" ", "\t", "\n", "\r"):
+            pos = self.pos - 1
+            while pos < len(self.text) and self.text[pos] in (" ", "\t"):
+                pos += 1
+            if pos < len(self.text) and self.text[pos] == "\r":
+                pos += 1
+            if pos >= len(self.text) or self.text[pos] != "\n":
+                raise self.invalid()
+            pos += 1
+            while pos < len(self.text) and self.text[pos] in (" ", "\t", "\n", "\r"):
+                pos += 1
+            self.pos = pos
+            return ""
+        raise self.invalid()
+
+    def quoted(self, quote: str) -> str:
+        self.pos += 1
+        parts: List[str] = []
+        while self.pos < len(self.text):
+            char = self.text[self.pos]
+            self.pos += 1
+            if char == quote:
+                return "".join(parts)
+            if quote == '"' and char == "\\":
+                char = self._decode_basic_escape(allow_line_ending=False)
+            elif (ord(char) < 32 and char != "\t") or ord(char) == 127 or 0xD800 <= ord(char) <= 0xDFFF:
+                raise self.invalid()
+            parts.append(char)
+        raise self.invalid()
+
+    def multiline_quoted(self, quote: str) -> str:
+        delim = quote * 3
+        self.pos += 3
+        if self.text.startswith("\r\n", self.pos):
+            self.pos += 2
+        elif self.text.startswith("\n", self.pos):
+            self.pos += 1
+        parts: List[str] = []
+        while self.pos < len(self.text):
+            if self.text.startswith(delim, self.pos):
+                run_end = self.pos
+                while run_end < len(self.text) and self.text[run_end] == quote:
+                    run_end += 1
+                run_len = run_end - self.pos
+                if run_len > 5:
+                    raise self.invalid()
+                if run_len > 3:
+                    parts.append(quote * (run_len - 3))
+                self.pos = run_end
+                return "".join(parts)
+            char = self.text[self.pos]
+            self.pos += 1
+            if quote == '"' and char == "\\":
+                parts.append(self._decode_basic_escape(allow_line_ending=True))
+                continue
+            if (ord(char) < 32 and char not in ("\t", "\n", "\r")) or ord(char) == 127 or 0xD800 <= ord(char) <= 0xDFFF:
+                raise self.invalid()
+            parts.append(char)
+        raise self.invalid()
+
+    def assignment(self, depth: int) -> None:
+        while True:
+            char = self.peek()
+            self.keys.append(self.quoted(char) if char in ("'", '"') else self.match(self.BARE_KEY))
+            if not self.take("."):
+                break
+        if not self.take("="):
+            raise self.invalid()
+        self.value(depth)
+
+    def array_whitespace(self) -> None:
+        # Arrays can span lines and include TOML comments.
+        while self.pos < len(self.text):
+            self.peek()
+            ch = self.text[self.pos:self.pos + 1]
+            if ch in ("\n", "\r"):
+                self.pos += 1
+            elif ch == "#":
+                self.pos += 1
+                while self.pos < len(self.text) and self.text[self.pos] not in ("\n", "\r"):
+                    c = self.text[self.pos]
+                    if (ord(c) < 32 and c != "\t") or ord(c) == 127 or 0xD800 <= ord(c) <= 0xDFFF:
+                        raise self.invalid()
+                    self.pos += 1
             else:
-                buf.append(ch)
-            continue
-        if ch in ('"', "'"):
-            q = ch
-        elif ch == ".":
-            seg = "".join(buf).strip()
-            if not seg:
-                raise ValueError(f"Invalid dotted key in -c/--config override: {raw!r}")
-            segments.append(seg)
-            buf = []
-        else:
-            buf.append(ch)
+                break
 
-    last_seg = "".join(buf).strip()
-    if not last_seg:
-        raise ValueError(f"Invalid dotted key in -c/--config override: {raw!r}")
-    segments.append(last_seg)
-    return segments, rhs
-
-
-def _extract_inline_table_keys(rhs: str) -> List[str]:
-    found: List[str] = []
-    if not rhs.startswith("{"):
-        return found
-    # Strip string literals first so string values inside inline tables do not false-positive
-    stripped_chars: List[str] = []
-    quote: Optional[str] = None
-    escaped = False
-    token_buf: List[str] = []
-    in_key_quote = False
-    for ch in rhs:
-        if escaped:
-            if in_key_quote:
-                token_buf.append(ch)
-            escaped = False
-            continue
-        if quote is not None:
-            if quote == '"' and ch == "\\":
-                escaped = True
-            elif ch == quote:
-                if in_key_quote:
-                    stripped_chars.append("".join(token_buf))
-                    token_buf = []
-                    in_key_quote = False
-                quote = None
-            elif in_key_quote:
-                token_buf.append(ch)
-            continue
-        if ch in ('"', "'"):
-            # Treat quoted token right after '{' or ',' or '.' as a potential key segment
-            prev_non_space = ""
-            for prev_ch in reversed(stripped_chars):
-                if not prev_ch.isspace():
-                    prev_non_space = prev_ch[-1]
+    def value(self, depth: int) -> None:
+        if depth > 64:
+            raise self.invalid()
+        char = self.peek()
+        if char in ("'", '"'):
+            if self.text.startswith(char * 3, self.pos):
+                self.multiline_quoted(char)
+            else:
+                self.quoted(char)
+        elif self.take("{"):
+            if not self.take("}"):
+                while True:
+                    self.assignment(depth + 1)
+                    if self.take("}"):
+                        break
+                    if not self.take(","):
+                        raise self.invalid()
+        elif self.take("["):
+            self.array_whitespace()
+            while not self.take("]"):
+                self.value(depth + 1)
+                self.array_whitespace()
+                if self.take("]"):
                     break
-            in_key_quote = prev_non_space in ("{", ",", ".")
-            quote = ch
-            if not in_key_quote:
-                stripped_chars.append('""')
+                if not self.take(","):
+                    raise self.invalid()
+                self.array_whitespace()
         else:
-            stripped_chars.append(ch)
+            self.match(self.BARE_VALUE)
 
-    sanitized = "".join(stripped_chars)
-    for m in re.finditer(r"(?:[{,]\s*)([A-Za-z0-9_./:-]+)\s*=", sanitized):
-        for part in m.group(1).split("."):
-            if part.strip():
-                found.append(part.strip())
-    return found
+    def scan(self) -> List[str]:
+        self.assignment(0)
+        if self.peek():
+            raise self.invalid()
+        return self.keys
 
 
 @contextlib.contextmanager
 def hold_run_meta_lock(run_dir: Path):
     if fcntl is None:
-        yield
-        return
-    run_dir.mkdir(parents=True, exist_ok=True)
+        raise OSError("Run metadata locking is unavailable.")
+    if run_dir.is_symlink():
+        raise ValueError(f"Refusing to lock symlinked run directory: {run_dir}")
+    run_dir.chmod(0o700)
     lock_path = run_dir / ".meta.lock"
-    with lock_path.open("a+", encoding="utf-8") as lf:
+    with open_private_text(lock_path, "a+") as lf:
         fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        yield
+
+
+def update_run_meta_atomic(
+    run_dir: Path,
+    meta_path: Path,
+    mutator: Callable[[Dict[str, Any]], Dict[str, Any]],
+) -> Dict[str, Any]:
+    with hold_run_meta_lock(run_dir):
         try:
-            yield
-        finally:
-            try:
-                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
-            except OSError:
-                pass
+            latest = json.loads(meta_path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            latest = {}
+        if not isinstance(latest, dict):
+            raise ValueError(f"Expected a JSON object in {meta_path}")
+        changes = mutator(latest)
+        if changes:
+            latest.update(changes)
+            write_json_atomic(meta_path, latest)
+        return latest
 
 
 def validate_config_override(item: str, *, memories_disabled: bool = False) -> None:
-    segments, rhs = _split_toml_key_and_value(item)
-    all_segs = [*segments, *_extract_inline_table_keys(rhs)]
-    for seg in all_segs:
+    for seg in ConfigOverrideScanner(item).scan():
         if _is_forbidden_config_segment(seg):
             raise ValueError(
                 f"Overriding `{seg}` via -c/--config is forbidden; sandboxing and approval policy are enforced by codex_run.py."
@@ -1937,7 +2089,7 @@ def is_pgid_alive(pgid: int) -> bool:
                     continue
                 stat_file = entry / "stat"
                 try:
-                    stat_text = stat_file.read_text(encoding="utf-8")
+                    stat_text = stat_file.read_text(encoding="utf-8", errors="replace")
                 except OSError:
                     continue
                 rparen = stat_text.rfind(")")
@@ -1973,7 +2125,7 @@ def terminate_pgid_by_id(
         try:
             os.killpg(target_pgid, signal.SIGTERM)
         except OSError:
-            if isinstance(pid, int) and pid > 0:
+            if isinstance(pid, int) and pid > 0 and (proc is None or proc.returncode is None):
                 try:
                     os.kill(pid, signal.SIGTERM)
                 except OSError:
@@ -1990,7 +2142,7 @@ def terminate_pgid_by_id(
         try:
             os.killpg(target_pgid, signal.SIGKILL)
         except OSError:
-            if isinstance(pid, int) and pid > 0:
+            if isinstance(pid, int) and pid > 0 and (proc is None or proc.returncode is None):
                 try:
                     os.kill(pid, signal.SIGKILL)
                 except OSError:
@@ -2006,7 +2158,7 @@ def terminate_pgid_by_id(
 
 
 def terminate_process_group(proc: subprocess.Popen) -> None:
-    terminate_pgid_by_id(proc.pid, proc.pid, proc=proc)
+    terminate_pgid_by_id(proc.pid, proc.pid if proc.poll() is None else None, proc=proc)
     if proc.poll() is None:
         try:
             proc.wait(timeout=1.0)
@@ -2085,21 +2237,33 @@ def execute_codex_run(args: argparse.Namespace) -> int:
     run_dir = cache_root / "runs" / run_id
     last_msg_path = run_dir / "last_message.md"
 
-    try:
-        ws = prepare_workspace_and_sandbox(
-            args,
-            home=home,
-            cache_root=cache_root,
-            run_id=run_id,
-            cwd_arg=cwd_arg,
-            target_cwd=target_cwd,
-            target_thread=target_thread,
-        )
-    except ValueError as exc:
-        sys.stderr.write(f"Error: {exc}\n")
-        return 2
+    with contextlib.ExitStack() as worktree_lock_stack:
+        try:
+            ws = prepare_workspace_and_sandbox(
+                args,
+                home=home,
+                cache_root=cache_root,
+                run_id=run_id,
+                cwd_arg=cwd_arg,
+                target_cwd=target_cwd,
+                target_thread=target_thread,
+                lock_stack=worktree_lock_stack,
+            )
+        except ValueError as exc:
+            sys.stderr.write(f"Error: {exc}\n")
+            return 2
 
-    with hold_worktree_shared_lock(ws["worktree_path"], cache_root / "worktrees"):
+        if ws["worktree_path"]:
+            if not ws.get("worktree_lock_held"):
+                worktree_lock_stack.enter_context(
+                    hold_worktree_shared_lock(ws["worktree_path"], cache_root / "worktrees")
+                )
+            if not (Path(ws["worktree_path"]).is_dir() and Path(ws["effective_cwd"]).is_dir()):
+                label = "Reused worktree" if ws["worktree_reused"] else "Worktree"
+                sys.stderr.write(
+                    f"Error: {label} was removed or its working directory is missing: {ws['effective_cwd']}\n"
+                )
+                return 2
         return _execute_codex_run_with_workspace(
             args,
             home=home,
@@ -2173,15 +2337,22 @@ def _execute_codex_run_with_workspace(
         sys.stderr.write(f"Error: {exc}\n")
         return 2
 
-    run_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        ensure_cache_root(cache_root)
+        ensure_private_directory(run_dir.parent)
+        ensure_private_directory(run_dir)
+    except (ValueError, OSError) as exc:
+        rollback_created_worktree(ws, cache_root / "worktrees")
+        sys.stderr.write(f"Error: {exc}\n")
+        return 2
     prompt_path = run_dir / "prompt.txt"
     events_path = run_dir / "events.jsonl"
     stderr_path = run_dir / "stderr.log"
     meta_path = run_dir / "meta.json"
 
-    prompt_path.write_text(prompt_record, encoding="utf-8")
-    events_path.write_text("", encoding="utf-8")
-    stderr_path.write_text("", encoding="utf-8")
+    write_private_text(prompt_path, prompt_record)
+    for artifact in (events_path, stderr_path, last_msg_path):
+        write_private_text(artifact, "")
 
     paths_record = {
         "run_dir": str(run_dir),
@@ -2196,7 +2367,8 @@ def _execute_codex_run_with_workspace(
     started_iso = utc_now_iso()
     config_defaults = read_codex_config_defaults(home)
     effective_model = getattr(args, "model", None) or config_defaults.get("model")
-    meta_lock = threading.Lock()
+    stream_lock = threading.Lock()
+    event_stream = EventStreamAccumulator(retain_history=False)
     meta: Dict[str, Any] = {
         "run_id": run_id,
         "subcommand": args.subcommand,
@@ -2237,19 +2409,17 @@ def _execute_codex_run_with_workspace(
         "context_usage": None,
         "errors": [],
         "warnings": [],
-        "progress": {
-            "completed_commands": 0,
-            "agent_messages": 0,
-            "last_event_at": None,
-            "last_message_preview": None,
-        },
+        "progress": dict(event_stream.progress),
         "output_bytes": 0,
         "output_source": None,
         "partial_output": False,
         "truncated": False,
         "paths": paths_record,
     }
-    write_json_atomic(meta_path, meta)
+    update_run_meta_atomic(run_dir, meta_path, lambda latest: {**meta, **latest})
+
+    def update_meta(**fields: Any) -> None:
+        update_run_meta_atomic(run_dir, meta_path, lambda latest: fields)
 
     _cancelled = threading.Event()
     proc_holder: Dict[str, Any] = {"proc": None, "signum": None}
@@ -2263,17 +2433,17 @@ def _execute_codex_run_with_workspace(
             try:
                 os.killpg(p.pid, signal.SIGTERM)
             except OSError:
-                try:
-                    os.kill(p.pid, signal.SIGTERM)
-                except OSError:
-                    pass
+                if p.returncode is None:
+                    try:
+                        os.kill(p.pid, signal.SIGTERM)
+                    except OSError:
+                        pass
 
     timed_out = False
-    stdout_chunks: List[str] = []
-    stderr_chunks: List[str] = []
-    t_in: Optional[threading.Thread] = None
-    t_out: Optional[threading.Thread] = None
-    t_err: Optional[threading.Thread] = None
+    stderr_tail = bytearray()
+    stderr_truncated = False
+    stop_draining = threading.Event()
+    drain_errors: List[str] = []
 
     prev_sigint = signal.getsignal(signal.SIGINT)
     prev_sigterm = signal.getsignal(signal.SIGTERM)
@@ -2282,14 +2452,13 @@ def _execute_codex_run_with_workspace(
     try:
         if _cancelled.is_set():
             sig = int(proc_holder["signum"] or signal.SIGTERM)
-            with meta_lock:
-                meta["status"] = "cancelled"
-                meta["exit_code"] = 128 + sig
-                meta["finished_at"] = utc_now_iso()
-                meta["duration_seconds"] = round(time.monotonic() - started_wall, 3)
-                meta["errors"] = [f"Terminated by signal {sig}."]
-                last_msg_path.write_text("", encoding="utf-8")
-                write_json_atomic(meta_path, meta)
+            update_meta(
+                status="cancelled",
+                exit_code=128 + sig,
+                finished_at=utc_now_iso(),
+                duration_seconds=round(time.monotonic() - started_wall, 3),
+                errors=[f"Terminated by signal {sig}."],
+            )
             return 128 + sig
 
         try:
@@ -2307,20 +2476,18 @@ def _execute_codex_run_with_workspace(
             )
             proc_holder["proc"] = proc
         except OSError as exc:
-            with meta_lock:
-                meta["status"] = "failed"
-                meta["finished_at"] = utc_now_iso()
-                meta["errors"] = [f"Failed to launch Codex CLI: {exc}"]
-                last_msg_path.write_text("", encoding="utf-8")
-                write_json_atomic(meta_path, meta)
+            update_run_meta_atomic(
+                run_dir, meta_path,
+                lambda latest: {
+                    "status": "failed",
+                    "finished_at": utc_now_iso(),
+                    "errors": [f"Failed to launch Codex CLI: {exc}"],
+                } if latest.get("status") == "running" else {},
+            )
             sys.stderr.write(f"Error: Failed to launch Codex CLI: {exc}\n")
             return 127
 
-        with meta_lock:
-            meta["pid"] = proc.pid
-            meta["pid_start_id"] = get_process_start_id(proc.pid)
-            meta["pgid"] = proc.pid
-            write_json_atomic(meta_path, meta)
+        update_meta(pid=proc.pid, pid_start_id=get_process_start_id(proc.pid), pgid=proc.pid)
 
         startup_line = (
             f"[codex-delegate | started | run_id={run_id} | meta={meta_path} | "
@@ -2358,66 +2525,75 @@ def _execute_codex_run_with_workspace(
         def drain_stdout() -> None:
             assert proc.stdout is not None
             last_meta_flush = 0.0
-            with events_path.open("w", encoding="utf-8") as ef:
-                for line in proc.stdout:
-                    stdout_chunks.append(line)
+            with proc.stdout as stdout, open_private_text(events_path, "w") as ef:
+                for line in stdout:
+                    if stop_draining.is_set():
+                        break
                     ef.write(line)
                     ef.flush()
-                    stripped = line.strip()
-                    if not stripped.startswith("{"):
-                        continue
-                    try:
-                        ev = json.loads(stripped)
-                    except json.JSONDecodeError:
-                        continue
-                    if not isinstance(ev, dict):
-                        continue
-                    ev_type = ev.get("type", "")
-                    urgent = False
-                    updated = False
-                    now_mono = time.monotonic()
-                    with meta_lock:
-                        if ev_type == "thread.started":
-                            tid = ev.get("thread_id") or ev.get("session_id")
-                            if isinstance(tid, str) and tid and meta.get("thread_id") != tid:
-                                meta["thread_id"] = tid
-                                meta["progress"]["last_event_at"] = utc_now_iso()
-                                urgent = True
-                                updated = True
-                        elif ev_type == "item.completed":
-                            item = ev.get("item")
-                            if isinstance(item, dict):
-                                itype = item.get("type", "")
-                                if itype == "command_execution":
-                                    meta["progress"]["completed_commands"] += 1
-                                    meta["progress"]["last_event_at"] = utc_now_iso()
-                                    updated = True
-                                elif itype in ("agent_message", "assistant_message", "message"):
-                                    msg = extract_text_from_item(item)
-                                    if msg:
-                                        meta["progress"]["agent_messages"] += 1
-                                        meta["progress"]["last_message_preview"] = msg.strip()[:160]
-                                        meta["progress"]["last_event_at"] = utc_now_iso()
-                                        updated = True
-                        if updated and (urgent or (now_mono - last_meta_flush) >= 2.0):
-                            try:
-                                write_json_atomic(meta_path, meta)
-                                last_meta_flush = now_mono
-                            except OSError:
-                                pass
+                    with stream_lock:
+                        if stop_draining.is_set():
+                            break
+                        old_thread = event_stream.thread_id
+                        updated = event_stream.feed_line(line)
+                        urgent = old_thread != event_stream.thread_id
+                        thread_id = event_stream.thread_id
+                        progress = dict(event_stream.progress) if updated else None
+                    now = time.monotonic()
+                    if progress is not None and (urgent or now - last_meta_flush >= 2.0):
+                        try:
+                            update_run_meta_atomic(
+                                run_dir, meta_path,
+                                lambda latest: {
+                                    "thread_id": thread_id or latest.get("thread_id"),
+                                    "progress": progress,
+                                } if not stop_draining.is_set() and latest.get("status") == "running" else {},
+                            )
+                            last_meta_flush = now
+                        except OSError:
+                            pass
 
         def drain_stderr() -> None:
             assert proc.stderr is not None
-            with stderr_path.open("w", encoding="utf-8") as sf:
-                for line in proc.stderr:
-                    clean = strip_ansi(line)
-                    stderr_chunks.append(clean)
-                    sf.write(clean)
-                    sf.flush()
+            carry = ""
+            with proc.stderr as stderr, open_private_text(stderr_path, "w") as sf:
+                for chunk in iter(lambda: stderr.readline(8192), ""):
+                    if stop_draining.is_set():
+                        return
+                    text = carry + chunk
+                    carry = ""
+                    # Preserve an ANSI sequence split across a read boundary.
+                    offset = text.rfind("\x1b")
+                    if offset >= 0 and ANSI_PREFIX_RE.fullmatch(text, offset) and len(text) - offset <= 8192:
+                        text, carry = text[:offset], text[offset:]
+                    persist_stderr(sf, strip_ansi(text))
+                if carry and not stop_draining.is_set():
+                    persist_stderr(sf, carry)
+
+        def persist_stderr(stream, text: str) -> None:
+            nonlocal stderr_truncated
+            stream.write(text)
+            stream.flush()
+            with stream_lock:
+                if stop_draining.is_set():
+                    return
+                stderr_tail.extend(text.encode("utf-8"))
+                overflow = len(stderr_tail) - STDERR_TAIL_BYTES
+                if overflow > 0:
+                    del stderr_tail[:overflow]
+                    stderr_truncated = True
+
+        def drain_log(name: str, drain: Callable[[], None]) -> None:
+            try:
+                drain()
+            except Exception as exc:
+                with stream_lock:
+                    if not stop_draining.is_set():
+                        drain_errors.append(f"Failed to drain {name}: {exc}")
 
         t_in = threading.Thread(target=feed_stdin, daemon=True)
-        t_out = threading.Thread(target=drain_stdout, daemon=True)
-        t_err = threading.Thread(target=drain_stderr, daemon=True)
+        t_out = threading.Thread(target=drain_log, args=("stdout", drain_stdout), daemon=True)
+        t_err = threading.Thread(target=drain_log, args=("stderr", drain_stderr), daemon=True)
         t_in.start()
         t_out.start()
         t_err.start()
@@ -2444,22 +2620,35 @@ def _execute_codex_run_with_workspace(
             except subprocess.TimeoutExpired:
                 continue
 
-        if _cancelled.is_set():
+        if is_pgid_alive(proc.pid):
             terminate_process_group(proc)
+
+        drain_deadline = time.monotonic() + 2.0
+        for worker in (t_out, t_err, t_in):
+            worker.join(timeout=max(0.0, drain_deadline - time.monotonic()))
+        pending_logs = [
+            name for name, worker in (("stdout", t_out), ("stderr", t_err)) if worker.is_alive()
+        ]
+        with stream_lock:
+            stop_draining.set()
     except BaseException as exc:
         p = proc_holder.get("proc")
         if p is not None:
-            terminate_process_group(p)
+            try:
+                terminate_process_group(p)
+            except Exception:
+                pass
         try:
-            with meta_lock:
-                with hold_run_meta_lock(run_dir):
-                    if meta.get("status") == "running":
-                        meta["status"] = "failed"
-                        meta["finished_at"] = utc_now_iso()
-                        meta["duration_seconds"] = round(time.monotonic() - started_wall, 3)
-                        meta["errors"] = [*(meta.get("errors") or []), f"Runner aborted unexpectedly: {exc!r}"]
-                        write_json_atomic(meta_path, meta)
-        except OSError:
+            update_run_meta_atomic(
+                run_dir, meta_path,
+                lambda latest: {
+                    "status": "failed",
+                    "finished_at": utc_now_iso(),
+                    "duration_seconds": round(time.monotonic() - started_wall, 3),
+                    "errors": [*(latest.get("errors") or []), f"Runner aborted unexpectedly: {exc!r}"],
+                } if latest.get("status") == "running" else {},
+            )
+        except (OSError, ValueError):
             pass
         raise
     finally:
@@ -2467,16 +2656,8 @@ def _execute_codex_run_with_workspace(
         signal.signal(signal.SIGTERM, prev_sigterm)
 
     cancelled_by_signal: Optional[int] = proc_holder["signum"]
-    if t_in is not None:
-        t_in.join(timeout=2)
-    if t_out is not None:
-        t_out.join(timeout=2)
-    if t_err is not None:
-        t_err.join(timeout=2)
-
-    raw_events = "".join(stdout_chunks)
-    clean_stderr = "".join(stderr_chunks).strip()
-    parsed = parse_events_jsonl(raw_events)
+    clean_stderr = stderr_tail.decode("utf-8", errors="ignore").strip()
+    parsed = event_stream.result()
     resolved_tid = parsed["thread_id"] or (
         target_thread if (args.subcommand == "reply" and target_thread != "last") else None
     )
@@ -2484,46 +2665,16 @@ def _execute_codex_run_with_workspace(
     body = ""
     output_source = "empty"
     if last_msg_path.is_file():
+        last_msg_path.chmod(0o600)
         body = last_msg_path.read_text(encoding="utf-8", errors="replace")
         if body.strip():
             output_source = "final_file"
     if not body.strip() and parsed["agent_messages"]:
         body = parsed["agent_messages"][-1]
         output_source = "events_fallback"
-        last_msg_path.write_text(body, encoding="utf-8")
+        write_private_text(last_msg_path, body)
     elif not last_msg_path.is_file():
-        last_msg_path.write_text("", encoding="utf-8")
-
-    external_cancel = (run_dir / "cancel.requested").is_file()
-    was_cancelled = cancelled_by_signal is not None or external_cancel
-
-    errors_list = list(parsed["errors"])
-    warnings_list = list(parsed["warnings"])
-    if was_cancelled:
-        status = "cancelled"
-        final_rc = (128 + cancelled_by_signal) if cancelled_by_signal is not None else 143
-        if cancelled_by_signal is not None:
-            errors_list.append(f"Terminated by signal {cancelled_by_signal}.")
-        else:
-            errors_list.append("Cancelled via codex_run.py cancel.")
-    elif timed_out:
-        status = "timed_out"
-        final_rc = 124
-        errors_list.append(f"Codex run timed out after {timeout_seconds}s.")
-    elif proc.returncode == 0:
-        status = "succeeded"
-        final_rc = 0
-    else:
-        status = "failed"
-        final_rc = proc.returncode if proc.returncode is not None else 1
-        if not errors_list and warnings_list:
-            errors_list.extend(warnings_list)
-
-    partial_output = (
-        (status != "succeeded" and bool(body.strip()))
-        or (status == "succeeded" and output_source == "empty")
-        or (status == "succeeded" and output_source == "events_fallback" and not parsed["turn_completed"])
-    )
+        write_private_text(last_msg_path, "")
 
     rollout_ctx = read_rollout_context_usage(home, resolved_tid)
     final_model = meta["model"]
@@ -2540,29 +2691,72 @@ def _execute_codex_run_with_workspace(
 
     output_bytes = len(body.encode("utf-8"))
     rendered_body, truncated = render_output_body(body, last_msg_path, max_inline_bytes)
-    with meta_lock:
-        with hold_run_meta_lock(run_dir):
-            meta.update(
-                {
-                    "status": status,
-                    "thread_id": resolved_tid,
-                    "model": final_model,
-                    "exit_code": final_rc if timed_out or was_cancelled else proc.returncode,
-                    "timed_out": timed_out,
-                    "finished_at": utc_now_iso(),
-                    "duration_seconds": round(time.monotonic() - started_wall, 3),
-                    "token_usage": parsed["token_usage"],
-                    "net_new_input_tokens": parsed["net_new_input_tokens"],
-                    "context_usage": context_usage,
-                    "errors": errors_list,
-                    "warnings": warnings_list,
-                    "output_bytes": output_bytes,
-                    "output_source": output_source,
-                    "partial_output": partial_output,
-                    "truncated": truncated,
-                }
-            )
-            write_json_atomic(meta_path, meta)
+
+    def finalize(latest: Dict[str, Any]) -> Dict[str, Any]:
+        external_cancel = (
+            latest.get("status") == "cancelled" or (run_dir / "cancel.requested").is_file()
+        )
+        was_cancelled = cancelled_by_signal is not None or external_cancel
+
+        errors_list = list(parsed["errors"])
+        warnings_list = [*parsed["warnings"], *drain_errors]
+        if stderr_truncated:
+            warnings_list.append("In-memory stderr tail capped at 64 KiB. See stderr.log for the full log.")
+        if pending_logs:
+            warnings_list.append(f"Log drain timed out for {', '.join(pending_logs)}. Output may be incomplete.")
+        if was_cancelled:
+            status = "cancelled"
+            final_rc = (128 + cancelled_by_signal) if cancelled_by_signal is not None else 143
+            if cancelled_by_signal is not None:
+                errors_list.append(f"Terminated by signal {cancelled_by_signal}.")
+            else:
+                errors_list.append("Cancelled via codex_run.py cancel.")
+        elif timed_out:
+            status = "timed_out"
+            final_rc = 124
+            errors_list.append(f"Codex run timed out after {timeout_seconds}s.")
+        elif proc.returncode == 0:
+            status = "succeeded"
+            final_rc = 0
+        else:
+            status = "failed"
+            final_rc = proc.returncode if proc.returncode is not None else 1
+            if not errors_list and warnings_list:
+                errors_list.extend(warnings_list)
+
+        partial_output = (
+            bool(pending_logs or drain_errors)
+            or (status != "succeeded" and bool(body.strip()))
+            or (status == "succeeded" and output_source == "empty")
+            or (status == "succeeded" and output_source == "events_fallback" and not parsed["turn_completed"])
+        )
+
+        return {
+            "status": status,
+            "thread_id": resolved_tid,
+            "model": final_model,
+            "exit_code": final_rc if timed_out or was_cancelled else proc.returncode,
+            "timed_out": timed_out,
+            "finished_at": utc_now_iso(),
+            "duration_seconds": round(time.monotonic() - started_wall, 3),
+            "token_usage": parsed["token_usage"],
+            "net_new_input_tokens": parsed["net_new_input_tokens"],
+            "context_usage": context_usage,
+            "errors": errors_list,
+            "warnings": warnings_list,
+            "output_bytes": output_bytes,
+            "output_source": output_source,
+            "partial_output": partial_output,
+            "truncated": truncated,
+            "progress": dict(event_stream.progress),
+        }
+
+    meta = update_run_meta_atomic(run_dir, meta_path, finalize)
+    status = meta["status"]
+    final_rc = meta["exit_code"] if meta["exit_code"] is not None else 1
+    errors_list = meta["errors"]
+    warnings_list = meta["warnings"]
+    partial_output = meta["partial_output"]
     prune_run_cache(cache_root / "runs", preserve_run_id=run_id)
 
     tok_str = format_token_summary(parsed["token_usage"])
@@ -2798,6 +2992,10 @@ def handle_cancel(args: argparse.Namespace) -> int:
     already_finished: List[str] = []
     errors: List[str] = []
 
+    if runs_dir.is_symlink():
+        sys.stderr.write(f"Error: Refusing symlinked runs directory: {runs_dir}\n")
+        return 1
+
     if cancel_all:
         candidate_ids: List[str] = []
         if runs_dir.is_dir():
@@ -2814,39 +3012,40 @@ def handle_cancel(args: argparse.Namespace) -> int:
     else:
         candidate_ids = target_ids
 
+    if runs_dir.is_dir() and not runs_dir.is_symlink():
+        ensure_cache_root(cache_root)
+        ensure_private_directory(runs_dir)
+
     for rid in candidate_ids:
         run_dir = runs_dir / rid
         meta_path = run_dir / "meta.json"
+        if run_dir.is_symlink() or meta_path.is_symlink():
+            msg = f"Refusing symlinked run state for {rid}"
+            errors.append(msg)
+            sys.stderr.write(f"Error: {msg}\n")
+            continue
         if not meta_path.is_file():
             msg = f"Run not found: {rid}"
             errors.append(msg)
             sys.stderr.write(f"Error: {msg}\n")
             continue
 
+        def request_cancel(latest: Dict[str, Any]) -> Dict[str, Any]:
+            if latest.get("status") == "running":
+                write_private_text(run_dir / "cancel.requested", utc_now_iso() + "\n")
+            return {}
+
         try:
-            mdata = json.loads(meta_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
-            msg = f"Failed to read meta.json for {rid}: {exc}"
+            mdata = update_run_meta_atomic(run_dir, meta_path, request_cancel)
+        except (OSError, ValueError) as exc:
+            msg = f"Failed to request cancellation for {rid}: {exc}"
             errors.append(msg)
             sys.stderr.write(f"Error: {msg}\n")
             continue
 
-        if not isinstance(mdata, dict):
-            msg = f"Corrupt meta.json for {rid}"
-            errors.append(msg)
-            sys.stderr.write(f"Error: {msg}\n")
-            continue
-
-        cur_status = mdata.get("status")
-        if cur_status != "running":
+        if mdata.get("status") != "running":
             already_finished.append(rid)
             continue
-
-        # Mark cancellation intent before signaling so wrapper process records status="cancelled"
-        try:
-            (run_dir / "cancel.requested").write_text(utc_now_iso() + "\n", encoding="utf-8")
-        except OSError:
-            pass
 
         pid = mdata.get("pid") if isinstance(mdata.get("pid"), int) else None
         pid_start_id = mdata.get("pid_start_id") if isinstance(mdata.get("pid_start_id"), str) else None
@@ -2877,31 +3076,30 @@ def handle_cancel(args: argparse.Namespace) -> int:
             while time.monotonic() < wait_deadline and matches_process_identity(runner_pid, runner_start_id):
                 time.sleep(0.03)
 
-        # Ensure meta.json reflects status == "cancelled" without racing runner's terminal write
-        with hold_run_meta_lock(run_dir):
-            try:
-                latest = json.loads(meta_path.read_text(encoding="utf-8"))
-                if isinstance(latest, dict):
-                    mdata = latest
-            except (OSError, json.JSONDecodeError):
-                pass
+        def finish_cancel(latest: Dict[str, Any]) -> Dict[str, Any]:
+            if latest.get("status") != "running":
+                return {}
+            errs = list(latest.get("errors") or [])
+            if not any("cancel" in str(e).lower() or "signal" in str(e).lower() for e in errs):
+                errs.append("Cancelled via codex_run.py cancel.")
+            return {
+                "status": "cancelled",
+                "finished_at": latest.get("finished_at") or utc_now_iso(),
+                "exit_code": 143 if latest.get("exit_code") is None else latest["exit_code"],
+                "errors": errs,
+            }
 
-            if mdata.get("status") == "running":
-                mdata["status"] = "cancelled"
-                if mdata.get("finished_at") is None:
-                    mdata["finished_at"] = utc_now_iso()
-                if mdata.get("exit_code") is None:
-                    mdata["exit_code"] = 143
-                errs = list(mdata.get("errors") or [])
-                if not any("cancel" in str(e).lower() or "signal" in str(e).lower() for e in errs):
-                    errs.append("Cancelled via codex_run.py cancel.")
-                mdata["errors"] = errs
-                write_json_atomic(meta_path, mdata)
-                cancelled.append(rid)
-            elif mdata.get("status") == "cancelled":
-                cancelled.append(rid)
-            else:
-                already_finished.append(rid)
+        try:
+            latest = update_run_meta_atomic(run_dir, meta_path, finish_cancel)
+        except (OSError, ValueError) as exc:
+            msg = f"Failed to record cancellation for {rid}: {exc}"
+            errors.append(msg)
+            sys.stderr.write(f"Error: {msg}\n")
+            continue
+        if latest.get("status") == "cancelled":
+            cancelled.append(rid)
+        else:
+            already_finished.append(rid)
 
     ok = len(errors) == 0
     payload = {
@@ -2912,6 +3110,22 @@ def handle_cancel(args: argparse.Namespace) -> int:
     }
     sys.stdout.write(json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
     return 0 if ok else 1
+
+
+def read_cached_run_metas(runs_dir: Path) -> Dict[str, Tuple[Path, Dict[str, Any]]]:
+    metas: Dict[str, Tuple[Path, Dict[str, Any]]] = {}
+    if runs_dir.is_dir():
+        for entry in sorted(runs_dir.iterdir(), key=lambda p: p.name):
+            mfile = entry / "meta.json"
+            if not mfile.is_file():
+                continue
+            try:
+                mdata = json.loads(mfile.read_text(encoding="utf-8"))
+                if isinstance(mdata, dict):
+                    metas[entry.name] = (mfile, mdata)
+            except (OSError, json.JSONDecodeError):
+                continue
+    return metas
 
 
 def handle_cleanup(args: argparse.Namespace) -> int:
@@ -2940,18 +3154,7 @@ def handle_cleanup(args: argparse.Namespace) -> int:
         sys.stderr.write(f"Error: {exc}\n")
         return 2
 
-    all_metas: Dict[str, Tuple[Path, Dict[str, Any]]] = {}
-    if runs_dir.is_dir():
-        for entry in sorted(runs_dir.iterdir(), key=lambda p: p.name):
-            mfile = entry / "meta.json"
-            if not mfile.is_file():
-                continue
-            try:
-                mdata = json.loads(mfile.read_text(encoding="utf-8"))
-                if isinstance(mdata, dict):
-                    all_metas[entry.name] = (mfile, mdata)
-            except (OSError, json.JSONDecodeError):
-                continue
+    all_metas = read_cached_run_metas(runs_dir)
 
     cleaned_ids: List[str] = []
     cleaned_worktrees: List[str] = []
@@ -2961,12 +3164,16 @@ def handle_cleanup(args: argparse.Namespace) -> int:
 
     if clean_all:
         candidate_ids = list(all_metas.keys())
-        if worktrees_root.is_dir():
+        if worktrees_root.is_dir() and not worktrees_root.is_symlink():
             for wt_entry in sorted(worktrees_root.iterdir(), key=lambda p: p.name):
-                if wt_entry.is_dir() and wt_entry.name not in all_metas:
+                if wt_entry.is_dir() and not wt_entry.is_symlink() and wt_entry.name not in all_metas:
                     candidate_ids.append(wt_entry.name)
     else:
         candidate_ids = target_ids
+
+    if runs_dir.is_dir() and not runs_dir.is_symlink():
+        ensure_cache_root(cache_root)
+        ensure_private_directory(runs_dir)
 
     for rid in candidate_ids:
         meta_pair = all_metas.get(rid)
@@ -2999,73 +3206,85 @@ def handle_cleanup(args: argparse.Namespace) -> int:
                 skipped.append({"run_id": rid, "worktree_path": wt_raw, "reason": "already_cleaned"})
             continue
 
-        # Check whether any run sharing this worktree is still actively running
-        sharing_runs = [
-            (other_rid, other_mfile, other_meta)
-            for other_rid, (other_mfile, other_meta) in all_metas.items()
-            if isinstance(other_meta.get("worktree_path"), str)
-            and other_meta["worktree_path"]
-            and str(Path(other_meta["worktree_path"]).resolve()) == wt_resolved_str
-        ]
-        active_holders = [other_rid for other_rid, _, other_meta in sharing_runs if is_meta_run_active(other_meta)]
-        wt_locked = is_worktree_locked_by_runner(wt_raw, worktrees_root)
-        if (active_holders or wt_locked) and not force:
-            holder_list = active_holders or [rid]
-            skipped.append(
-                {
-                    "run_id": rid,
-                    "worktree_path": wt_raw,
-                    "reason": "active_run",
-                    "active_runs": holder_list,
-                }
-            )
-            if not clean_all:
-                msg = f"Run {holder_list[0]} is still active; cancel it first or pass --force."
-                errors.append(msg)
-                sys.stderr.write(f"Error: {msg}\n")
-            continue
+        lock = contextlib.nullcontext(True) if force else try_acquire_worktree_exclusive_lock(wt_raw, worktrees_root)
+        try:
+            with lock as acquired:
+                current_metas = read_cached_run_metas(runs_dir) if acquired else all_metas
+                if rid in current_metas:
+                    mdata = current_metas[rid][1]
+                sharing_runs = [
+                    (other_rid, other_mfile, other_meta)
+                    for other_rid, (other_mfile, other_meta) in current_metas.items()
+                    if isinstance(other_meta.get("worktree_path"), str)
+                    and other_meta["worktree_path"]
+                    and str(Path(other_meta["worktree_path"]).resolve()) == wt_resolved_str
+                ]
+                active_holders = [other_rid for other_rid, _, other_meta in sharing_runs if is_meta_run_active(other_meta)]
+                if (active_holders or not acquired) and not force:
+                    holder_list = active_holders or [rid]
+                    skipped.append(
+                        {
+                            "run_id": rid,
+                            "worktree_path": wt_raw,
+                            "reason": "active_run",
+                            "active_runs": holder_list,
+                        }
+                    )
+                    if not clean_all:
+                        msg = f"Run {holder_list[0]} is still active; cancel it first or pass --force."
+                        errors.append(msg)
+                        sys.stderr.write(f"Error: {msg}\n")
+                    continue
 
-        src_root = mdata.get("source_repo_root") if isinstance(mdata.get("source_repo_root"), str) else None
-        if not src_root:
-            for _, _, other_meta in sharing_runs:
-                if isinstance(other_meta.get("source_repo_root"), str) and other_meta["source_repo_root"]:
-                    src_root = other_meta["source_repo_root"]
-                    break
-        if not src_root or not os.path.isdir(src_root):
-            src_root = infer_source_repo_from_worktree(Path(wt_raw))
+                src_root = mdata.get("source_repo_root") if isinstance(mdata.get("source_repo_root"), str) else None
+                if not src_root:
+                    for _, _, other_meta in sharing_runs:
+                        if isinstance(other_meta.get("source_repo_root"), str) and other_meta["source_repo_root"]:
+                            src_root = other_meta["source_repo_root"]
+                            break
+                if not src_root or not os.path.isdir(src_root):
+                    src_root = infer_source_repo_from_worktree(Path(wt_raw))
 
-        wt_branch = mdata.get("worktree_branch") if isinstance(mdata.get("worktree_branch"), str) else None
-        if not wt_branch:
-            for _, _, other_meta in sharing_runs:
-                if isinstance(other_meta.get("worktree_branch"), str) and other_meta["worktree_branch"]:
-                    wt_branch = other_meta["worktree_branch"]
-                    break
-        if not wt_branch and fallback_wt.name == rid:
-            wt_branch = f"codex-delegate/{rid}"
+                wt_branch = mdata.get("worktree_branch") if isinstance(mdata.get("worktree_branch"), str) else None
+                if not wt_branch:
+                    for _, _, other_meta in sharing_runs:
+                        if isinstance(other_meta.get("worktree_branch"), str) and other_meta["worktree_branch"]:
+                            wt_branch = other_meta["worktree_branch"]
+                            break
+                if not wt_branch and fallback_wt.name == rid:
+                    wt_branch = f"codex-delegate/{rid}"
 
-        rm_err = remove_managed_worktree(
-            wt_raw=wt_raw,
-            worktrees_root=worktrees_root,
-            src_root=src_root,
-            wt_branch=wt_branch,
-        )
-        if rm_err is not None:
-            errors.append(rm_err)
-            sys.stderr.write(f"Error: {rm_err}\n")
-            continue
+                rm_err = remove_managed_worktree(
+                    wt_raw=wt_raw,
+                    worktrees_root=worktrees_root,
+                    src_root=src_root,
+                    wt_branch=wt_branch,
+                )
+                if rm_err is not None:
+                    errors.append(rm_err)
+                    sys.stderr.write(f"Error: {rm_err}\n")
+                    continue
 
-        processed_wt_paths.add(wt_resolved_str)
-        cleaned_worktrees.append(wt_raw)
-        cleaned_at = utc_now_iso()
-        if sharing_runs:
-            for other_rid, other_mfile, other_meta in sharing_runs:
-                other_meta["worktree_cleaned"] = True
-                other_meta["worktree_cleaned_at"] = cleaned_at
-                write_json_atomic(other_mfile, other_meta)
-                if other_rid not in cleaned_ids:
-                    cleaned_ids.append(other_rid)
-        else:
-            cleaned_ids.append(rid)
+                processed_wt_paths.add(wt_resolved_str)
+                cleaned_worktrees.append(wt_raw)
+                cleaned_at = utc_now_iso()
+                if sharing_runs:
+                    for other_rid, other_mfile, _ in sharing_runs:
+                        update_run_meta_atomic(
+                            other_mfile.parent, other_mfile,
+                            lambda latest: {
+                                "worktree_cleaned": True,
+                                "worktree_cleaned_at": cleaned_at,
+                            } if latest else {},
+                        )
+                        if other_rid not in cleaned_ids:
+                            cleaned_ids.append(other_rid)
+                else:
+                    cleaned_ids.append(rid)
+        except (OSError, ValueError) as exc:
+            msg = f"Failed to clean worktree {wt_raw}: {exc}"
+            errors.append(msg)
+            sys.stderr.write(f"Error: {msg}\n")
 
     ok = len(errors) == 0
     payload = {
@@ -3226,7 +3445,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     review_parser.add_argument("--base", help="Review changes against the given base branch/ref.")
     review_parser.add_argument("--commit", help="Review changes introduced by a commit SHA.")
-    review_parser.add_argument("--title", help="Optional commit/PR title to display in the review summary.")
+    review_parser.add_argument("--title", help="Optional title for a --commit review.")
     review_parser.add_argument(
         "stdin_marker",
         nargs="?",

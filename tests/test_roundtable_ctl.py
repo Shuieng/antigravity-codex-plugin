@@ -1,16 +1,20 @@
 from __future__ import annotations
 
 import ast
+import fcntl
 import http.server
 import json
 import os
 import re
 import socket
+import stat
 import subprocess
 import sys
 import threading
 from pathlib import Path
 from typing import Any
+
+import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPT_PATH = REPO_ROOT / "skills" / "codex-roundtable" / "scripts" / "roundtable_ctl.py"
@@ -130,6 +134,38 @@ def test_init_and_show_persist_and_recover_three_bucket_roundtable_ledger(
     assert "Locked Decisions" in res_show.stdout
 
 
+def test_concurrent_init_waits_for_ledger_lock_and_preserves_updates(tmp_path: Path) -> None:
+    rt_dir = tmp_path / "roundtables" / "shared"
+    rt_dir.mkdir(parents=True)
+    args = ["--cache-dir", str(tmp_path), "init", "--roundtable-id", "shared"]
+    children = []
+    with (rt_dir / ".ledger.lock").open("wb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            for topic in ("First initializer", "Second initializer"):
+                children.append(subprocess.Popen(
+                    [sys.executable, str(SCRIPT_PATH), *args, "--topic", topic],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                ))
+            for child in children:
+                with pytest.raises(subprocess.TimeoutExpired):
+                    child.wait(timeout=0.4)
+            assert not (rt_dir / "ledger.json").exists()
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+            results = [child.communicate(timeout=5) for child in children]
+
+    assert sorted(child.returncode for child in children) == [0, 1], results
+    assert any("already exists" in stderr for _, stderr in results)
+    update = run_ctl("--cache-dir", str(tmp_path), "update", "shared", "--add-fact", "Retained fact")
+    assert update.returncode == 0, update.stderr
+    duplicate = run_ctl(*args)
+    assert duplicate.returncode == 1, duplicate.stderr
+    shown = run_ctl("--cache-dir", str(tmp_path), "show", "shared", "--json")
+    assert shown.returncode == 0, shown.stderr
+    assert "Retained fact" in json.loads(shown.stdout)["verified_facts"]
+
+
 def test_update_mutates_buckets_tracks_tokens_and_flags_rotation(
     tmp_path: Path,
 ) -> None:
@@ -245,6 +281,27 @@ def test_update_mutates_buckets_tracks_tokens_and_flags_rotation(
     )
     assert up_topic.returncode == 0, up_topic.stderr
     assert "ROTATE_RECOMMENDED" in up_topic.stdout
+
+
+@pytest.mark.parametrize("threshold_args", [(), ("--token-threshold", "1000000")])
+def test_rotate_check_context_utilization_survives_token_threshold_override(
+    tmp_path: Path, threshold_args: tuple[str, ...],
+) -> None:
+    cache_args = ("--cache-dir", str(tmp_path))
+    init = run_ctl(*cache_args, "init", "--roundtable-id", "context-rotation")
+    assert init.returncode == 0, init.stderr
+    update = run_ctl(
+        *cache_args, "update", "context-rotation",
+        "--input-tokens", "1", "--context-tokens", "80", "--context-window", "100",
+    )
+    assert update.returncode == 0, update.stderr
+
+    check = run_ctl(*cache_args, "rotate-check", "context-rotation", "--json", *threshold_args)
+    assert check.returncode == 0, check.stderr
+    status = json.loads(check.stdout)
+    assert status["status"] == "ROTATE_RECOMMENDED"
+    assert status["cumulative_input_tokens"] == 1
+    assert status["reasons"] == ["context_utilization 80/100 (80.0%) >= 70%"]
 
 
 def test_rotate_check_emits_seed_summary_and_rotated_update_resets_thread_watermark(
@@ -369,7 +426,10 @@ def test_rotate_check_emits_seed_summary_and_rotated_update_resets_thread_waterm
 
 
 class _CaptureCreateConversationServer:
-    def __init__(self, status_code: int = 200, response_body: dict[str, Any] | None = None) -> None:
+    def __init__(
+        self, status_code: int = 200, response_body: dict[str, Any] | None = None,
+        *, truncate_response: bool = False,
+    ) -> None:
         self.status_code = status_code
         self.response_body = (
             response_body
@@ -395,7 +455,7 @@ class _CaptureCreateConversationServer:
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(payload)))
                 self.end_headers()
-                self.wfile.write(payload)
+                self.wfile.write(payload[:5] if truncate_response else payload)
 
             def log_message(self, format: str, *args: object) -> None:  # noqa: A002
                 return
@@ -482,6 +542,32 @@ def test_spawn_creates_dedicated_conversation_via_rpc_and_records_parent_link(
     assert ledger["parent_conversation_id"] == "parent-conv-555"
     assert ledger["conversation_id"] == "spawned-conv-888"
     assert ledger["handoff_brief_path"] == str(brief_path)
+
+
+@pytest.mark.parametrize("status_code", [200, 503])
+def test_spawn_falls_back_when_rpc_response_body_is_truncated(
+    tmp_path: Path, status_code: int,
+) -> None:
+    with _CaptureCreateConversationServer(status_code, truncate_response=True) as server:
+        result = run_ctl(
+            "--cache-dir", str(tmp_path), "spawn", "--roundtable-id", "rpc-truncated",
+            env_overrides={
+                "ANTIGRAVITY_LS_ADDRESS": server.address,
+                "ANTIGRAVITY_CSRF_TOKEN": "test-token",
+            },
+        )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stderr == ""
+    assert "spawn_mode: fallback" in result.stdout
+    assert "fallback_reason:" in result.stdout
+    assert "IncompleteRead" in result.stdout
+    if status_code == 503:
+        assert "HTTP 503" in result.stdout
+    assert "READY-TO-COPY HANDOFF PROMPT" in result.stdout
+    brief = tmp_path / "roundtables" / "rpc-truncated" / "handoff_brief.md"
+    assert brief.is_file()
+    assert str(brief) in result.stdout.split("READY-TO-COPY HANDOFF PROMPT", 1)[1]
 
 
 def test_spawn_graceful_fallbacks_and_resolve_with_and_without_parent_link(
@@ -718,11 +804,160 @@ def _stdlib_module_names() -> frozenset[str]:
     return _PY39_STDLIB_FALLBACK
 
 
+@pytest.mark.parametrize("existing_state", [False, True], ids=["new", "existing"])
+def test_roundtable_state_is_private_with_permissive_umask(
+    tmp_path: Path, existing_state: bool,
+) -> None:
+    cache = tmp_path / "cache"
+    rt_dir = cache / "roundtables" / "private"
+    directories = (cache, rt_dir.parent, rt_dir)
+    files = tuple(rt_dir / name for name in (
+        ".ledger.lock", "ledger.json", "ledger.md", "handoff_brief.md", "resolution_brief.md",
+    ))
+    export_dir = tmp_path / "export"
+    export_dir.mkdir()
+    export_dir.chmod(0o755)
+    exported_brief = export_dir / "handoff.md"
+
+    previous_umask = os.umask(0o022)
+    try:
+        if existing_state:
+            rt_dir.mkdir(parents=True)
+            cache.chmod(0o755)
+            for path in files:
+                path.write_text("old contents", encoding="utf-8")
+        for args in (
+            ("init", "--roundtable-id", "private", "--force"),
+            ("spawn", "private", "--brief-out", str(exported_brief)),
+            ("resolve", "private", "--decision", "Keep state private"),
+        ):
+            result = run_ctl("--cache-dir", str(cache), *args)
+            assert result.returncode == 0, result.stderr
+    finally:
+        os.umask(previous_umask)
+
+    if existing_state:
+        assert stat.S_IMODE(cache.stat().st_mode) == 0o755
+    else:
+        assert stat.S_IMODE(cache.stat().st_mode) == 0o700
+
+    for path in (rt_dir.parent, rt_dir):
+        assert stat.S_IMODE(path.stat().st_mode) == 0o700, path
+    for path in (*files, exported_brief):
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600, path
+    assert stat.S_IMODE(export_dir.stat().st_mode) == 0o755
+    assert set(rt_dir.iterdir()) == set(files)
+
+
+def test_spawn_does_not_bind_old_conversation_after_concurrent_init_force(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("roundtable_ctl_test_mod", SCRIPT_PATH)
+    assert spec is not None and spec.loader is not None
+    ctl = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ctl)
+    cache = tmp_path / "cache"
+    rt_id = "rt-reset-race"
+
+    class RacingOpener:
+        def open(self, req, timeout=10):
+            # While CreateConversation RPC is in flight, reset the ledger with init --force!
+            res = run_ctl(
+                "--cache-dir",
+                str(cache),
+                "init",
+                "--roundtable-id",
+                rt_id,
+                "--topic",
+                "Brand New Topic",
+                "--force",
+            )
+            assert res.returncode == 0, res.stderr
+
+            class FakeResp:
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_a):
+                    return False
+
+                def read(self):
+                    return b'{"conversation":{"id":"conv-stale-old-topic"}}'
+
+            return FakeResp()
+
+    monkeypatch.setenv("ANTIGRAVITY_LS_ADDRESS", "127.0.0.1:43210")
+    monkeypatch.setenv("ANTIGRAVITY_CSRF_TOKEN", "csrf-test")
+    monkeypatch.setattr(ctl.urllib.request, "build_opener", lambda *_a, **_kw: RacingOpener())
+
+    args = ctl.build_parser().parse_args(
+        ["--cache-dir", str(cache), "spawn", "--roundtable-id", rt_id, "--topic", "Old Topic", "--json"]
+    )
+    rc = ctl.cmd_spawn(args, cache)
+    assert rc == 0
+    captured = capsys.readouterr()
+    out = json.loads(captured.out)
+    assert out["spawn_mode"] == "rpc"
+    assert out["conversation_id"] == "conv-stale-old-topic"
+    assert out["ledger_bound"] is False
+    assert "reset" in captured.err.lower()
+
+    latest = json.loads((cache / "roundtables" / rt_id / "ledger.json").read_text(encoding="utf-8"))
+    assert latest["topic"] == "Brand New Topic"
+    assert latest["conversation_id"] is None
+
+    # Even if the stale Conversation runs its emitted handoff `show --conversation-id ... --expected-generation ...`,
+    # the generation guard refuses to overwrite the reset ledger!
+    brief_text = Path(out["handoff_brief"]).read_text(encoding="utf-8")
+    m = re.search(r"--expected-generation\s+([A-Za-z0-9_-]+)", brief_text)
+    assert m is not None, "handoff_brief must embed --expected-generation guard"
+    stale_gen = m.group(1)
+    stale_show = run_ctl(
+        "--cache-dir",
+        str(cache),
+        "show",
+        "--roundtable-id",
+        rt_id,
+        "--conversation-id",
+        "conv-stale-old-topic",
+        "--expected-generation",
+        stale_gen,
+    )
+    assert stale_show.returncode == 1
+    assert "newer generation" in stale_show.stderr
+    after_stale = json.loads((cache / "roundtables" / rt_id / "ledger.json").read_text(encoding="utf-8"))
+    assert after_stale["topic"] == "Brand New Topic"
+    assert after_stale["conversation_id"] is None
+    assert after_stale["conversation_id_aliases"] == []
+
+    # Same generation guard blocks stale `resolve --expected-generation` from resolving the reset ledger!
+    stale_resolve = run_ctl(
+        "--cache-dir",
+        str(cache),
+        "resolve",
+        "--roundtable-id",
+        rt_id,
+        "--expected-generation",
+        stale_gen,
+        "--decision",
+        "Stale decision",
+    )
+    assert stale_resolve.returncode == 1
+    assert "newer generation" in stale_resolve.stderr
+    after_stale_res = json.loads((cache / "roundtables" / rt_id / "ledger.json").read_text(encoding="utf-8"))
+    assert after_stale_res["status"] == "active"
+    assert after_stale_res["locked_decisions"] == []
+
+
 def test_default_cache_root_respects_xdg_and_home_and_uses_stdlib_only(
     tmp_path: Path,
 ) -> None:
     # Verify pure Python 3.9+ standard-library imports only
-    tree = ast.parse(SCRIPT_PATH.read_text(encoding="utf-8"), filename=str(SCRIPT_PATH))
+    tree = ast.parse(
+        SCRIPT_PATH.read_text(encoding="utf-8"), filename=str(SCRIPT_PATH), feature_version=(3, 9),
+    )
     imported_roots: set[str] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
