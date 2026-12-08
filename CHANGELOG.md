@@ -4,6 +4,16 @@ All notable changes to `antigravity-codex-plugin` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.3] - 2026-12-08
+
+### Added
+- **Configurable Inline Truncation Ceiling (`CODEX_DELEGATE_MAX_INLINE_BYTES`, `codex_run.py`)**: Added optional `CODEX_DELEGATE_MAX_INLINE_BYTES` environment-variable fallback for `--max-inline-bytes` (explicit CLI flag takes precedence; positive integers only, defaulting to `8192`), documented in CLI `--help` epilogs and both READMEs (#1).
+- **Guarded Optional Python 3.11+ Stdlib Lint Support (`scripts/check_repo.py`)**: Extended the repository stdlib-only AST linter to permit optional Python 3.11+ stdlib modules (`tomllib`) strictly inside `try`/`except ImportError` guards so Python 3.9 compatibility remains enforced (#1).
+- **Plugin Update & Release Notification Guide (`README.md`, `README.zh-CN.md`)**: Documented manual upgrade commands (`agy plugin install` in-place overwrite and `install_local.sh` workflows), `agy plugin list` version inspection, and GitHub **Watch → Custom → Releases** subscriptions for GitHub-installed plugins.
+
+### Fixed
+- **Multiline TOML `config.toml` Default Parsing (`codex_run.py`)**: Switched `read_codex_config_defaults` to Python 3.11+ stdlib `tomllib` (normalizing dates and non-finite floats while excluding table/array-of-table values) with a hardened Python 3.9/3.10 fallback scanner tracking multiline strings and multiline array bracket depth (#1).
+
 ## [0.2.2] - 2026-12-08
 
 ### Added
@@ -55,6 +65,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Evidence-gated `codex-roundtable` controller (`roundtable_ctl.py`) with Three-Bucket `Roundtable Ledger`, context/token thread rotation checks, dedicated roundtable `Conversation` spawning, and `Resolution Brief` generation.
 - Local installer (`scripts/install_local.sh`) supporting clean runtime copies, `--link` developer mode, status checks, and backup/restore rollback.
 
+[0.2.3]: https://github.com/yss-off/antigravity-codex-plugin/compare/v0.2.2...v0.2.3
 [0.2.2]: https://github.com/yss-off/antigravity-codex-plugin/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/yss-off/antigravity-codex-plugin/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/yss-off/antigravity-codex-plugin/compare/v0.1.0...v0.2.0

@@ -121,6 +121,14 @@ cd antigravity-codex-plugin
 
 </details>
 
+### Updating & Release Notifications
+
+Plugins installed from a GitHub URL or local clone do **not** auto-update in the background. To upgrade to the latest release (your enabled/disabled setting in Antigravity is preserved):
+
+- **Installed via `agy plugin install`**: re-run `agy plugin install https://github.com/yss-off/antigravity-codex-plugin` to overwrite the existing installation in place.
+- **Installed via `install_local.sh`**: run `git pull && ./scripts/install_local.sh install` in your clone (or just `git pull` when using `--link`).
+- **Check version & get notified**: run `agy plugin list` to inspect your installed version, and click **Watch → Custom → Releases** on GitHub to receive notifications whenever a new release is published.
+
 ---
 
 ## Why `antigravity-codex-plugin`?

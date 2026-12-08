@@ -121,6 +121,14 @@ cd antigravity-codex-plugin
 
 </details>
 
+### 更新插件与订阅新版本
+
+通过 GitHub 链接或本地克隆安装的插件**不会**在后台自动实时更新。升级到最新版本（不会丢失你在 Antigravity 中原有的启用/禁用设置）：
+
+- **通过 `agy plugin install` 安装的用户**：重新运行 `agy plugin install https://github.com/yss-off/antigravity-codex-plugin` 即可直接覆盖升级。
+- **通过 `install_local.sh` 安装的用户**：进入本地仓库目录运行 `git pull && ./scripts/install_local.sh install`（若使用 `--link` 软链模式，仅需 `git pull`）。
+- **查看当前版本与订阅提醒**：运行 `agy plugin list` 可查看本机已安装版本号；在 GitHub 仓库右上角点击 **Watch → Custom → Releases**，每次发布新版本时都会自动收到提醒。
+
 ---
 
 ## 为什么用 `antigravity-codex-plugin`？
