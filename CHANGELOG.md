@@ -4,6 +4,22 @@ All notable changes to `antigravity-codex-plugin` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.2] - 2026-12-08
+
+### Added
+- **Offline Model Catalog, Expanded Reasoning Efforts & `--service-tier` (`codex_run.py`)**: `status` now reads `$CODEX_HOME/models_cache.json` offline via bounded `fd` checks (degrading cleanly to `config.toml` defaults without network refreshes), promotes top-level `service_tier` defaults (handling quoted/Unicode-escaped keys and ignoring multiline string bodies), expands `--reasoning-effort` to 8 levels (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`), and adds `--service-tier` forwarding (`-c service_tier="..."`) with full TOML key-path conflict rejection against top-level `-c service_tier=...`.
+- **Optional `--idle-timeout` Watchdog with Byte-Level Dual Heartbeat (`codex_run.py`)**: Added opt-in `--idle-timeout <seconds>` (disabled by default to preserve unbounded runs) tracking raw stdout/stderr byte arrival and bounded asynchronous discovery / size-growth tracking of the run's exact `-<thread_id>.jsonl` rollout file (pre-bound baselines for `reply`, strict post-`thread.started` binding for `fork`), unified locked terminal verdicting (`timeout_reason: "wall"|"idle"`, exit `124`, cancel precedence), and post-finalize signal handler restoration so blocked stdout cannot hold worktree locks on `SIGTERM`.
+- **Fail-Closed Sandbox Ceiling, Exact `windows.sandbox` Blocking & Recursion Guard (`codex_run.py`)**: Added `CODEX_DELEGATE_MAX_SANDBOX` (`read-only` / `workspace-write`, rejecting invalid settings or unauthorized write requests before worktree creation while preserving read-only `reply` worktree inspection), upgraded `ConfigOverrideScanner` to full decoded TOML key paths so `windows.sandbox` is blocked without false-blocking `mcp_servers.sandbox.*`, and added `CODEX_DELEGATE_DEPTH` enforcement to block nested recursive runner calls.
+- **Process Environment Hygiene & macOS `Codex.app` Fallback (`codex_run.py`)**: Stripped inherited `CODEX_THREAD_ID` and `CODEX_SESSION_ID` from child environments, set `NO_COLOR=1`, added macOS `Codex.app` launcher fallback candidates after `PATH`, and fixed `resolve_underlying_codex` so direct binaries are not misreported as wrappers.
+- **Executable Repository Lints & CI Gate (`scripts/check_repo.py`, `tests/test_repo_lint.py`, `AGENTS.md`)**: Added a zero-dependency repository contract linter wired into GitHub Actions CI verifying Python 3.9 syntax & stdlib-only imports, shell syntax & executable bits, forbidden flags, CLI `--help` contracts, canonical `GLOSSARY.md` terminology, personal-path hygiene, rule/skill/root budgets, and `plugin.json`/`CHANGELOG.md` version parity.
+
+### Fixed
+- **End-to-End Proxy Credential Redaction (`codex_run.py`)**: Fixed `redact_proxy_url` crashes on invalid ports, staged Codex `-o` output into a private temporary file before atomic sanitized publication to `last_message.md` (with honest `output=none` and failure reporting on publish errors), and applied credential masking before truncation and persistence across `stderr.log` (cross-chunk & EOF-safe), `last_message_preview`, `meta.json`, stdout envelopes, `status`, `runs`/`cancel`/`cleanup`, and tracebacks while keeping `events.jsonl` verbatim as a local forensic artifact.
+- **Resolved `Roundtable Ledger` Rendering (`roundtable_ctl.py`)**: Rendered resolved ledgers' empty open-tradeoff sections as resolved (`all resolved` / `已全部结案`) instead of `none yet`.
+
+### Changed
+- **Ablation-Backed Agent Context Pruning & Expanded Test Suite**: Removed obsolete `docs/agents/domain.md`, pruned redundant prose from `SKILL.md` files and community templates while adding a minimal 4-line root `AGENTS.md` and richer CLI `--help` epilogs, and expanded automated test coverage from 100 to 205 passing tests across Python 3.9–3.13.
+
 ## [0.2.1] - 2026-12-02
 
 ### Fixed
@@ -39,6 +55,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Evidence-gated `codex-roundtable` controller (`roundtable_ctl.py`) with Three-Bucket `Roundtable Ledger`, context/token thread rotation checks, dedicated roundtable `Conversation` spawning, and `Resolution Brief` generation.
 - Local installer (`scripts/install_local.sh`) supporting clean runtime copies, `--link` developer mode, status checks, and backup/restore rollback.
 
+[0.2.2]: https://github.com/yss-off/antigravity-codex-plugin/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/yss-off/antigravity-codex-plugin/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/yss-off/antigravity-codex-plugin/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/yss-off/antigravity-codex-plugin/releases/tag/v0.1.0

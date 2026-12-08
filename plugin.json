@@ -1,7 +1,7 @@
 {
   "name": "antigravity-codex-plugin",
   "displayName": "Antigravity Codex Plugin",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Pair Antigravity's plain-language host assistant with Codex as complementary models—driving Codex, translating dense output into human prose, and breaking single-AI monologues via async delegation, isolated worktrees, blind roundtables, and fresh adversarial reviews.",
   "logo": "assets/logo.svg",
   "author": "Shuieng Yuan",
