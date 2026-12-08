@@ -186,6 +186,16 @@ cd antigravity-codex-plugin
 | `cancel` | Process-group signal | Terminate an active background `<run_id>` across its entire child process group (`SIGTERM` → `SIGKILL`) and mark `meta.json` cancelled without overwriting finished runs. |
 | `cleanup` | Worktree maintenance | Remove delegated temporary Git worktrees cleanly by `<run_id>` or `--all` without touching your primary checkout. |
 
+All five execution commands accept `--reasoning-effort` (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`) and `--service-tier <tier>`. The runner forwards these as requested values and records them in `meta.json`. Tier names use 1–32 ASCII letters, digits, underscores, or hyphens. Use either `--service-tier` or a top-level `-c service_tier=...` override. Use full long options or documented short options such as `-m` and `-i`.
+
+`--timeout <seconds>` caps total runtime. `--idle-timeout <seconds>` stops a run after a period without stdout or stderr bytes or growth in its own rollout file. Both accept finite positive seconds and are disabled by default. Timeout exits with code `124`, and `runs --json` displays the `wall` or `idle` reason. Cancellation takes precedence.
+
+`CODEX_DELEGATE_MAX_SANDBOX` accepts `read-only` or `workspace-write`. The read-only ceiling rejects `--write`, `--in-place`, and `--add-dir` and allows read-only replies to reuse an existing worktree. Set no ceiling by unsetting the variable. `status` reports invalid values, and `runs`, `cancel`, and `cleanup` remain usable.
+
+`status` reads `$CODEX_HOME/models_cache.json` offline and shows visible models and their capabilities under `model_catalog`. `CODEX_HOME` defaults to `~/.codex`. If the cache is unavailable, the catalog reports the configured model when present and explains the fallback. The runner removes inherited `CODEX_THREAD_ID` and `CODEX_SESSION_ID` and sets `NO_COLOR=1` in the child environment.
+
+`last_message.md`, `stderr.log`, and runner diagnostics mask proxy credentials. Keep `events.jsonl` and `prompt.txt` private. They contain the raw event stream and submitted prompt.
+
 ```bash
 RUNNER="$HOME/.gemini/config/plugins/antigravity-codex-plugin/skills/codex-delegate/scripts/codex_run.py"
 
@@ -256,7 +266,7 @@ python3 "$RT_CTL" resolve --roundtable-id <id> --decision "D1: Default --write t
 <br>
 
 **Prerequisites**
-- **OpenAI Codex CLI** (`@openai/codex`) installed and authenticated (`codex --version`). Resolved strictly in order: `$CODEX_BIN` → `~/.local/bin/codex` (preserving local proxy wrappers such as `clash-proxy.env`) → newest NVM `@openai/codex` binary → system `PATH`.
+- Install and authenticate the **OpenAI Codex CLI** (`@openai/codex`). The runner checks `$CODEX_BIN`, `~/.local/bin/codex` (including local proxy wrappers), the newest NVM `@openai/codex` binary, then system `PATH`. On macOS it then checks `Codex.app` in the system and user Applications directories.
 - **Python 3.9+** (standard library only — zero third-party `pip` runtime dependencies, verified across Python 3.9–3.13 in CI).
 - **Git** (for diff review and isolated `--write` worktrees).
 

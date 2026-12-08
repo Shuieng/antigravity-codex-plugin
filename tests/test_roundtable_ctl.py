@@ -1852,6 +1852,17 @@ def test_roundtable_ctl_upserts_keyed_decisions_preserves_claims_boundaries_and_
     assert "H1:" not in h2_sections["已否决方案与依据"]
     assert "H1: 平铺四段在单臂测试下可减少 30% 冗余字数" in h2_sections["已评估或待核验的技术判断"]
 
+    # Resolved ledger.md renders "all resolved" rather than misleading "none yet" for open trade-offs
+    resolved_zh_ledger = (rt_dir / "ledger.md").read_text(encoding="utf-8")
+    assert "_（已全部结案）_" in resolved_zh_ledger
+
+    init_en = run_ctl("--cache-dir", str(cache_dir), "init", "--roundtable-id", "rt-en-res", "--topic", "Lock check")
+    assert init_en.returncode == 0
+    assert run_ctl("--cache-dir", str(cache_dir), "resolve", "--roundtable-id", "rt-en-res", "--decision", "D1: Keep").returncode == 0
+    resolved_en_ledger = (cache_dir / "roundtables" / "rt-en-res" / "ledger.md").read_text(encoding="utf-8")
+    assert "_(all resolved)_" in resolved_en_ledger
+
+
 
 
 

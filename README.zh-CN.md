@@ -186,6 +186,16 @@ cd antigravity-codex-plugin
 | `cancel` | 进程组终止 | 向指定 `<run_id>` 的整个子进程组发送 `SIGTERM` → `SIGKILL` 并标记 `meta.json` 为已取消（绝不覆盖已结束任务状态）。 |
 | `cleanup` | Worktree 清理 | 按 `<run_id>` 或 `--all` 安全清理 `<cache_dir>/worktrees/` 下的临时 Git Worktree，不影响主工作区。 |
 
+五个执行子命令均支持 `--reasoning-effort`（`none`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`、`ultra`）和 `--service-tier <tier>`。运行器透传请求值并记录在 `meta.json`。服务档位由 1–32 个 ASCII 字母、数字、下划线或连字符组成。`--service-tier` 与顶层 `-c service_tier=...` 二选一。请使用完整长选项或文档列出的短选项，如 `-m` 和 `-i`。
+
+`--timeout <秒数>` 限制总运行时长。`--idle-timeout <秒数>` 在 stdout、stderr 均无新字节且本线程的 rollout 文件无新增内容时计空闲时间。两者都接受有限正数，默认关闭。超时退出码为 `124`，`runs --json` 显示原因 `wall` 或 `idle`。取消优先于超时。
+
+`CODEX_DELEGATE_MAX_SANDBOX` 接受 `read-only` 或 `workspace-write`。设为 `read-only` 时拒绝 `--write`、`--in-place` 和 `--add-dir`，只读续接仍可复用已有 Worktree。取消设置该变量即可移除上限。配错时可用 `status` 查看，也可继续使用 `runs`、`cancel` 和 `cleanup`。
+
+`status` 离线读取 `$CODEX_HOME/models_cache.json`，在 `model_catalog` 中显示可见模型及其能力。`CODEX_HOME` 默认为 `~/.codex`。缓存不可用时，目录会显示配置中的模型（如有）和降级原因。运行器在子进程环境中清除继承的 `CODEX_THREAD_ID` 和 `CODEX_SESSION_ID`，并设置 `NO_COLOR=1`。
+
+`last_message.md`、`stderr.log` 和运行器诊断会遮蔽代理凭据。`events.jsonl` 保存原始事件，`prompt.txt` 保存提交的提示词，请在本地保管这两份文件。
+
 ```bash
 RUNNER="$HOME/.gemini/config/plugins/antigravity-codex-plugin/skills/codex-delegate/scripts/codex_run.py"
 
@@ -256,7 +266,7 @@ python3 "$RT_CTL" resolve --roundtable-id <id> --decision "D1: --write 默认在
 <br>
 
 **环境要求**
-- **OpenAI Codex CLI**（`@openai/codex`），已完成登录鉴权（`codex --version`）。按固定优先级解析：`$CODEX_BIN` → `~/.local/bin/codex`（保留本机代理封装脚本如 `clash-proxy.env`）→ NVM 最新版 `@openai/codex` → 系统 `PATH`。
+- 安装 **OpenAI Codex CLI**（`@openai/codex`）并完成登录。运行器依次查找 `$CODEX_BIN`、`~/.local/bin/codex`（含本地代理封装脚本）、NVM 中最新的 `@openai/codex` 和系统 `PATH`。在 macOS 上，最后查找系统及用户 Applications 目录内的 `Codex.app`。
 - **Python 3.9+**（纯标准库实现，零第三方 `pip` 运行时依赖，GitHub Actions 实测覆盖 Python 3.9–3.13）。
 - **Git**（用于代码库审查及 `--write` 隔离 Worktree 创建）。
 

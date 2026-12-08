@@ -21,7 +21,10 @@ import urllib.error
 import urllib.request
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
+
+RoundtableStatus = Literal["active", "resolved"]
+ArtifactLang = Literal["en", "zh"]
 
 DEFAULT_TOKEN_THRESHOLD = 1_000_000
 DEFAULT_CONTEXT_UTILIZATION_THRESHOLD = 0.70
@@ -148,6 +151,11 @@ def render_ledger_markdown(ledger: dict[str, Any]) -> str:
     ctx_tokens = ledger.get("context_tokens")
     ctx_window = ledger.get("context_window")
     empty_label = "_（暂无）_" if is_zh else "_(none yet)_"
+    open_tradeoff_empty = (
+        ("_（已全部结案）_" if is_zh else "_(all resolved)_")
+        if ledger.get("status") == "resolved"
+        else empty_label
+    )
 
     if is_zh:
         lines = [
@@ -189,7 +197,7 @@ def render_ledger_markdown(ledger: dict[str, Any]) -> str:
                 "",
                 "## 3. 价值权衡与已锁定决议",
                 "### 未决权衡项",
-                format_bullet_list(ledger.get("normative_tradeoffs") or [], empty_label),
+                format_bullet_list(ledger.get("normative_tradeoffs") or [], open_tradeoff_empty),
                 "",
             ]
         )
@@ -249,7 +257,7 @@ def render_ledger_markdown(ledger: dict[str, Any]) -> str:
             "",
             "## 3. Normative Trade-offs & Locked Decisions",
             "### Open Normative Trade-offs",
-            format_bullet_list(ledger.get("normative_tradeoffs") or [], empty_label),
+            format_bullet_list(ledger.get("normative_tradeoffs") or [], open_tradeoff_empty),
             "",
         ]
     )
@@ -1642,6 +1650,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="roundtable_ctl.py",
         description="Manage Three-Bucket Roundtable Ledgers, dedicated Conversation spawning, and Resolution Briefs.",
+        epilog=(
+            "State & Rotation:\n"
+            "  show / update / resolve auto-sync $ANTIGRAVITY_CONVERSATION_ID (preserving prior aliases across /compact or /btw).\n"
+            "  ROTATE_RECOMMENDED triggers at >=70% context utilization (--context-tokens/--context-window), >=1,000,000 net input tokens, or --new-topic."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument(
         "--cache-dir",
