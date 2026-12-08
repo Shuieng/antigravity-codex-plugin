@@ -26,7 +26,6 @@
     <rect x="0" y="0" width="1200" height="3" fill="#38BDF8" fill-opacity="0.75"/>
 
     <!-- Left column: Brand emblem, title, thesis, install bar -->
-    
   <g transform="translate(42, 42) scale(0.36)">
     <defs>
       <linearGradient id="hlogo_dark_bg" x1="28" y1="28" x2="228" y2="228" gradientUnits="userSpaceOnUse">
@@ -63,31 +62,31 @@
     <circle cx="176" cy="160" r="8.5" fill="#34D399" stroke="#0D1422" stroke-width="3"/>
   </g>
 
-    <!-- Eyebrow pill (tight balanced padding) -->
+    <!-- Eyebrow pill -->
     <rect x="148" y="54" width="218" height="26" rx="13" fill="#0C2233" stroke="#1E4B6E" stroke-width="1"/>
     <circle cx="163" cy="67" r="3.8" fill="#38BDF8"/>
-    <text x="174" y="71.2" fill="#38BDF8" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Ubuntu Mono', 'Noto Sans Mono', monospace" font-size="11.5" font-weight="600">ANTIGRAVITY PLUGIN · v0.1.0</text>
+    <text x="174" y="71.2" fill="#38BDF8" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Ubuntu Mono', 'Noto Sans Mono', monospace" font-size="11.5" font-weight="600">ANTIGRAVITY PLUGIN · v0.2.2</text>
 
-    <!-- Main wordmark (sized cleanly for 24-char plugin name) -->
+    <!-- Main wordmark -->
     <text x="148" y="124" fill="#F0F6FC" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Ubuntu', 'Liberation Sans', sans-serif" font-size="35" font-weight="800" letter-spacing="-0.9">antigravity-codex-plugin</text>
 
-    <!-- Value proposition (2 clean lines) -->
-    <text x="54" y="180" fill="#94A3B8" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Ubuntu', 'Liberation Sans', sans-serif" font-size="18.5" font-weight="500">Timeout-free asynchronous Codex CLI delegation, isolated Git</text>
-    <text x="54" y="208" fill="#94A3B8" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Ubuntu', 'Liberation Sans', sans-serif" font-size="18.5" font-weight="500">worktree edits, and evidence-gated three-way roundtables.</text>
+    <!-- Value proposition -->
+    <text x="54" y="180" fill="#94A3B8" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Ubuntu', 'Liberation Sans', sans-serif" font-size="18.5" font-weight="500">Let Antigravity drive Codex and translate dense output into</text>
+    <text x="54" y="208" fill="#94A3B8" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Ubuntu', 'Liberation Sans', sans-serif" font-size="18.5" font-weight="500">plain language—two complementary models, better than one.</text>
 
-    <!-- Three concise pillar chips (aligned with install bar width = 606) -->
+    <!-- Three pillar chips -->
     <g transform="translate(54, 232)">
       <rect x="0" y="0" width="184" height="28" rx="7" fill="#131922" stroke="#263244" stroke-width="1"/>
       <circle cx="15" cy="14" r="3.5" fill="#38BDF8"/>
-      <text x="27" y="18.5" fill="#F0F6FC" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Ubuntu', 'Liberation Sans', sans-serif" font-size="12.5" font-weight="600">No 3-Min Timeout</text>
+      <text x="27" y="18.5" fill="#F0F6FC" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Ubuntu', 'Liberation Sans', sans-serif" font-size="12.5" font-weight="600">Plain-Language Layer</text>
 
       <rect x="196" y="0" width="194" height="28" rx="7" fill="#131922" stroke="#263244" stroke-width="1"/>
       <circle cx="211" cy="14" r="3.5" fill="#FBBF24"/>
-      <text x="223" y="18.5" fill="#F0F6FC" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Ubuntu', 'Liberation Sans', sans-serif" font-size="12.5" font-weight="600">Isolated Worktrees</text>
+      <text x="223" y="18.5" fill="#F0F6FC" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Ubuntu', 'Liberation Sans', sans-serif" font-size="12.5" font-weight="600">Dual-Model Synergy</text>
 
       <rect x="402" y="0" width="204" height="28" rx="7" fill="#131922" stroke="#263244" stroke-width="1"/>
       <circle cx="417" cy="14" r="3.5" fill="#34D399"/>
-      <text x="429" y="18.5" fill="#F0F6FC" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Ubuntu', 'Liberation Sans', sans-serif" font-size="12.5" font-weight="600">Zero Pip Dependencies</text>
+      <text x="429" y="18.5" fill="#F0F6FC" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Ubuntu', 'Liberation Sans', sans-serif" font-size="12.5" font-weight="600">Safe Async Foundation</text>
     </g>
 
     <!-- One-line install bar -->
@@ -97,48 +96,52 @@
     <rect x="598" y="291" width="50" height="22" rx="5" fill="#131922" stroke="#263244" stroke-width="1"/>
     <text x="623" y="306" text-anchor="middle" fill="#64748B" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Ubuntu Mono', 'Noto Sans Mono', monospace" font-size="10.5" font-weight="600">CLI</text>
 
-    <!-- Right column: Telemetry instrument panel -->
-    <g transform="translate(700, 34)">
-      <rect x="0" y="0" width="456" height="292" rx="14" fill="#131922" stroke="#334155" stroke-width="1.2"/>
+    <!-- Right column: Foreground Mediation Before -> After card -->
+    <g transform="translate(696, 26)">
+      <rect x="0" y="0" width="464" height="308" rx="14" fill="#131922" stroke="#334155" stroke-width="1.2"/>
 
       <!-- Window chrome -->
-      <circle cx="22" cy="22" r="5" fill="#F87171" fill-opacity="0.85"/>
-      <circle cx="38" cy="22" r="5" fill="#FBBF24" fill-opacity="0.85"/>
-      <circle cx="54" cy="22" r="5" fill="#34D399" fill-opacity="0.85"/>
-      <text x="74" y="26" fill="#64748B" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Ubuntu Mono', 'Noto Sans Mono', monospace" font-size="11.5" font-weight="600">EXECUTION TELEMETRY · LIVE</text>
-      <line x1="0" y1="42" x2="456" y2="42" stroke="#263244" stroke-width="1"/>
+      <circle cx="22" cy="21" r="4.8" fill="#F87171" fill-opacity="0.85"/>
+      <circle cx="38" cy="21" r="4.8" fill="#FBBF24" fill-opacity="0.85"/>
+      <circle cx="54" cy="21" r="4.8" fill="#34D399" fill-opacity="0.85"/>
+      <text x="74" y="25" fill="#64748B" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Ubuntu Mono', 'Noto Sans Mono', monospace" font-size="11" font-weight="600">FOREGROUND MEDIATION · 1 + 1 &gt; 2</text>
+      <line x1="0" y1="40" x2="464" y2="40" stroke="#263244" stroke-width="1"/>
 
-      <!-- Row 1: Sync MCP failure -->
-      <rect x="20" y="56" width="416" height="58" rx="9" fill="#161E29" stroke="#60242D" stroke-width="1"/>
-      <text x="34" y="78" fill="#64748B" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Ubuntu Mono', 'Noto Sans Mono', monospace" font-size="11.5" font-weight="600">SYNC MCP CALL</text>
-      <rect x="288" y="65" width="134" height="22" rx="6" fill="#2D1418" stroke="#60242D" stroke-width="1"/>
-      <text x="355" y="80" text-anchor="middle" fill="#F87171" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Ubuntu Mono', 'Noto Sans Mono', monospace" font-size="11" font-weight="700">03:00 KILLED</text>
-      <rect x="34" y="95" width="388" height="7" rx="3.5" fill="#0B1017"/>
-      <rect x="34" y="95" width="138" height="7" rx="3.5" fill="#F87171" fill-opacity="0.85"/>
-      <line x1="172" y1="91" x2="172" y2="106" stroke="#F87171" stroke-width="2"/>
+      <!-- Row 1: Raw Codex shorthand -->
+      <rect x="18" y="52" width="428" height="72" rx="9" fill="#161E29" stroke="#60242D" stroke-width="1"/>
+      <text x="32" y="72" fill="#64748B" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Ubuntu Mono', 'Noto Sans Mono', monospace" font-size="10.5" font-weight="700">RAW CODEX OUTPUT</text>
+      <rect x="314" y="59" width="118" height="19" rx="5" fill="#2D1418" stroke="#60242D" stroke-width="1"/>
+      <text x="373" y="72" text-anchor="middle" fill="#F87171" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Ubuntu Mono', 'Noto Sans Mono', monospace" font-size="9.5" font-weight="700">AGI SHORTHAND</text>
+      <text x="32" y="94" fill="#94A3B8" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Ubuntu Mono', 'Noto Sans Mono', monospace" font-size="10.3">codex_run.py:214 pid!=None skips runner_pid -&gt; stale;</text>
+      <text x="32" y="111" fill="#94A3B8" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Ubuntu Mono', 'Noto Sans Mono', monospace" font-size="10.3">events_fallback w/o turn.completed bypasses partial.</text>
 
-      <!-- Row 2: codex-delegate async success (generous vertical padding) -->
-      <rect x="20" y="126" width="416" height="74" rx="9" fill="#161E29" stroke="#1A5344" stroke-width="1.2"/>
-      <text x="34" y="148" fill="#F0F6FC" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Ubuntu Mono', 'Noto Sans Mono', monospace" font-size="12" font-weight="700">codex-delegate · xhigh audit</text>
-      <rect x="288" y="135" width="134" height="22" rx="6" fill="#0B2922" stroke="#1A5344" stroke-width="1"/>
-      <text x="355" y="150" text-anchor="middle" fill="#34D399" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Ubuntu Mono', 'Noto Sans Mono', monospace" font-size="11" font-weight="700">08:42 PASSED</text>
-      <rect x="34" y="165" width="388" height="8" rx="4" fill="#0B1017"/>
-      <rect x="34" y="165" width="388" height="8" rx="4" fill="#34D399"/>
-      <text x="34" y="190" fill="#64748B" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Ubuntu Mono', 'Noto Sans Mono', monospace" font-size="10.5">process-group async · reactive wake · ≤ 8 KB envelope</text>
+      <!-- Mediation connector pill -->
+      <line x1="232" y1="124" x2="232" y2="152" stroke="#38BDF8" stroke-width="1.5" stroke-dasharray="3 2"/>
+      <rect x="74" y="128" width="316" height="20" rx="10" fill="#0C2233" stroke="#1E4B6E" stroke-width="1"/>
+      <text x="232" y="141.5" text-anchor="middle" fill="#38BDF8" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Ubuntu Mono', 'Noto Sans Mono', monospace" font-size="9.8" font-weight="700">↓ verify code · drop false alarms · rewrite prose</text>
 
-      <!-- Row 3: 3 guardrail mini tiles -->
-      <g transform="translate(20, 214)">
-        <rect x="0" y="0" width="132" height="60" rx="8" fill="#161E29" stroke="#263244" stroke-width="1"/>
-        <text x="12" y="22" fill="#64748B" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Ubuntu Mono', 'Noto Sans Mono', monospace" font-size="10" font-weight="600">SANDBOX</text>
-        <text x="12" y="44" fill="#38BDF8" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Ubuntu Mono', 'Noto Sans Mono', monospace" font-size="12.5" font-weight="700">read-only</text>
+      <!-- Row 2: Antigravity plain-language reply -->
+      <rect x="18" y="152" width="428" height="84" rx="9" fill="#161E29" stroke="#1A5344" stroke-width="1.2"/>
+      <text x="32" y="171" fill="#F0F6FC" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Ubuntu Mono', 'Noto Sans Mono', monospace" font-size="11" font-weight="700">Antigravity × Codex</text>
+      <rect x="294" y="158" width="138" height="19" rx="5" fill="#0B2922" stroke="#1A5344" stroke-width="1"/>
+      <text x="363" y="171" text-anchor="middle" fill="#34D399" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Ubuntu Mono', 'Noto Sans Mono', monospace" font-size="9.5" font-weight="700">PLAIN &amp; VERIFIED</text>
+      <text x="32" y="192" fill="#F0F6FC" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Ubuntu', 'Liberation Sans', sans-serif" font-size="12" font-weight="500">2 real bugs confirmed (1 false alarm dropped): a run</text>
+      <text x="32" y="209" fill="#F0F6FC" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Ubuntu', 'Liberation Sans', sans-serif" font-size="12" font-weight="500">finalizing can look stale; cut-off logs now flag partial.</text>
+      <text x="32" y="226" fill="#64748B" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Ubuntu Mono', 'Noto Sans Mono', monospace" font-size="9.6">source verified · full transcript → last_message.md</text>
 
-        <rect x="142" y="0" width="132" height="60" rx="8" fill="#161E29" stroke="#263244" stroke-width="1"/>
-        <text x="154" y="22" fill="#64748B" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Ubuntu Mono', 'Noto Sans Mono', monospace" font-size="10" font-weight="600">WRITE MODE</text>
-        <text x="154" y="44" fill="#FBBF24" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Ubuntu Mono', 'Noto Sans Mono', monospace" font-size="12.5" font-weight="700">worktree</text>
+      <!-- Row 3: 3 reliability mini tiles -->
+      <g transform="translate(18, 246)">
+        <rect x="0" y="0" width="136" height="48" rx="8" fill="#161E29" stroke="#263244" stroke-width="1"/>
+        <text x="12" y="19" fill="#64748B" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Ubuntu Mono', 'Noto Sans Mono', monospace" font-size="9.5" font-weight="600">ASYNC RUNS</text>
+        <text x="12" y="38" fill="#38BDF8" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Ubuntu Mono', 'Noto Sans Mono', monospace" font-size="12" font-weight="700">no 3m cap</text>
 
-        <rect x="284" y="0" width="132" height="60" rx="8" fill="#161E29" stroke="#263244" stroke-width="1"/>
-        <text x="296" y="22" fill="#64748B" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Ubuntu Mono', 'Noto Sans Mono', monospace" font-size="10" font-weight="600">DIFF AUDIT</text>
-        <text x="296" y="44" fill="#34D399" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Ubuntu Mono', 'Noto Sans Mono', monospace" font-size="12.5" font-weight="700">--fresh</text>
+        <rect x="146" y="0" width="136" height="48" rx="8" fill="#161E29" stroke="#263244" stroke-width="1"/>
+        <text x="158" y="19" fill="#64748B" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Ubuntu Mono', 'Noto Sans Mono', monospace" font-size="9.5" font-weight="600">WRITE MODE</text>
+        <text x="158" y="38" fill="#FBBF24" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Ubuntu Mono', 'Noto Sans Mono', monospace" font-size="12" font-weight="700">worktree</text>
+
+        <rect x="292" y="0" width="136" height="48" rx="8" fill="#161E29" stroke="#263244" stroke-width="1"/>
+        <text x="304" y="19" fill="#64748B" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Ubuntu Mono', 'Noto Sans Mono', monospace" font-size="9.5" font-weight="600">DIFF AUDIT</text>
+        <text x="304" y="38" fill="#34D399" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Ubuntu Mono', 'Noto Sans Mono', monospace" font-size="12" font-weight="700">--fresh</text>
       </g>
     </g>
   </g>

@@ -1,16 +1,20 @@
 from __future__ import annotations
 
 import ast
+import fcntl
 import http.server
 import json
 import os
 import re
 import socket
+import stat
 import subprocess
 import sys
 import threading
 from pathlib import Path
 from typing import Any
+
+import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPT_PATH = REPO_ROOT / "skills" / "codex-roundtable" / "scripts" / "roundtable_ctl.py"
@@ -130,6 +134,38 @@ def test_init_and_show_persist_and_recover_three_bucket_roundtable_ledger(
     assert "Locked Decisions" in res_show.stdout
 
 
+def test_concurrent_init_waits_for_ledger_lock_and_preserves_updates(tmp_path: Path) -> None:
+    rt_dir = tmp_path / "roundtables" / "shared"
+    rt_dir.mkdir(parents=True)
+    args = ["--cache-dir", str(tmp_path), "init", "--roundtable-id", "shared"]
+    children = []
+    with (rt_dir / ".ledger.lock").open("wb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            for topic in ("First initializer", "Second initializer"):
+                children.append(subprocess.Popen(
+                    [sys.executable, str(SCRIPT_PATH), *args, "--topic", topic],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                ))
+            for child in children:
+                with pytest.raises(subprocess.TimeoutExpired):
+                    child.wait(timeout=0.4)
+            assert not (rt_dir / "ledger.json").exists()
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+            results = [child.communicate(timeout=5) for child in children]
+
+    assert sorted(child.returncode for child in children) == [0, 1], results
+    assert any("already exists" in stderr for _, stderr in results)
+    update = run_ctl("--cache-dir", str(tmp_path), "update", "shared", "--add-fact", "Retained fact")
+    assert update.returncode == 0, update.stderr
+    duplicate = run_ctl(*args)
+    assert duplicate.returncode == 1, duplicate.stderr
+    shown = run_ctl("--cache-dir", str(tmp_path), "show", "shared", "--json")
+    assert shown.returncode == 0, shown.stderr
+    assert "Retained fact" in json.loads(shown.stdout)["verified_facts"]
+
+
 def test_update_mutates_buckets_tracks_tokens_and_flags_rotation(
     tmp_path: Path,
 ) -> None:
@@ -245,6 +281,27 @@ def test_update_mutates_buckets_tracks_tokens_and_flags_rotation(
     )
     assert up_topic.returncode == 0, up_topic.stderr
     assert "ROTATE_RECOMMENDED" in up_topic.stdout
+
+
+@pytest.mark.parametrize("threshold_args", [(), ("--token-threshold", "1000000")])
+def test_rotate_check_context_utilization_survives_token_threshold_override(
+    tmp_path: Path, threshold_args: tuple[str, ...],
+) -> None:
+    cache_args = ("--cache-dir", str(tmp_path))
+    init = run_ctl(*cache_args, "init", "--roundtable-id", "context-rotation")
+    assert init.returncode == 0, init.stderr
+    update = run_ctl(
+        *cache_args, "update", "context-rotation",
+        "--input-tokens", "1", "--context-tokens", "80", "--context-window", "100",
+    )
+    assert update.returncode == 0, update.stderr
+
+    check = run_ctl(*cache_args, "rotate-check", "context-rotation", "--json", *threshold_args)
+    assert check.returncode == 0, check.stderr
+    status = json.loads(check.stdout)
+    assert status["status"] == "ROTATE_RECOMMENDED"
+    assert status["cumulative_input_tokens"] == 1
+    assert status["reasons"] == ["context_utilization 80/100 (80.0%) >= 70%"]
 
 
 def test_rotate_check_emits_seed_summary_and_rotated_update_resets_thread_watermark(
@@ -369,7 +426,10 @@ def test_rotate_check_emits_seed_summary_and_rotated_update_resets_thread_waterm
 
 
 class _CaptureCreateConversationServer:
-    def __init__(self, status_code: int = 200, response_body: dict[str, Any] | None = None) -> None:
+    def __init__(
+        self, status_code: int = 200, response_body: dict[str, Any] | None = None,
+        *, truncate_response: bool = False,
+    ) -> None:
         self.status_code = status_code
         self.response_body = (
             response_body
@@ -395,7 +455,7 @@ class _CaptureCreateConversationServer:
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(payload)))
                 self.end_headers()
-                self.wfile.write(payload)
+                self.wfile.write(payload[:5] if truncate_response else payload)
 
             def log_message(self, format: str, *args: object) -> None:  # noqa: A002
                 return
@@ -482,6 +542,32 @@ def test_spawn_creates_dedicated_conversation_via_rpc_and_records_parent_link(
     assert ledger["parent_conversation_id"] == "parent-conv-555"
     assert ledger["conversation_id"] == "spawned-conv-888"
     assert ledger["handoff_brief_path"] == str(brief_path)
+
+
+@pytest.mark.parametrize("status_code", [200, 503])
+def test_spawn_falls_back_when_rpc_response_body_is_truncated(
+    tmp_path: Path, status_code: int,
+) -> None:
+    with _CaptureCreateConversationServer(status_code, truncate_response=True) as server:
+        result = run_ctl(
+            "--cache-dir", str(tmp_path), "spawn", "--roundtable-id", "rpc-truncated",
+            env_overrides={
+                "ANTIGRAVITY_LS_ADDRESS": server.address,
+                "ANTIGRAVITY_CSRF_TOKEN": "test-token",
+            },
+        )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stderr == ""
+    assert "spawn_mode: fallback" in result.stdout
+    assert "fallback_reason:" in result.stdout
+    assert "IncompleteRead" in result.stdout
+    if status_code == 503:
+        assert "HTTP 503" in result.stdout
+    assert "READY-TO-COPY HANDOFF PROMPT" in result.stdout
+    brief = tmp_path / "roundtables" / "rpc-truncated" / "handoff_brief.md"
+    assert brief.is_file()
+    assert str(brief) in result.stdout.split("READY-TO-COPY HANDOFF PROMPT", 1)[1]
 
 
 def test_spawn_graceful_fallbacks_and_resolve_with_and_without_parent_link(
@@ -718,11 +804,160 @@ def _stdlib_module_names() -> frozenset[str]:
     return _PY39_STDLIB_FALLBACK
 
 
+@pytest.mark.parametrize("existing_state", [False, True], ids=["new", "existing"])
+def test_roundtable_state_is_private_with_permissive_umask(
+    tmp_path: Path, existing_state: bool,
+) -> None:
+    cache = tmp_path / "cache"
+    rt_dir = cache / "roundtables" / "private"
+    directories = (cache, rt_dir.parent, rt_dir)
+    files = tuple(rt_dir / name for name in (
+        ".ledger.lock", "ledger.json", "ledger.md", "handoff_brief.md", "resolution_brief.md",
+    ))
+    export_dir = tmp_path / "export"
+    export_dir.mkdir()
+    export_dir.chmod(0o755)
+    exported_brief = export_dir / "handoff.md"
+
+    previous_umask = os.umask(0o022)
+    try:
+        if existing_state:
+            rt_dir.mkdir(parents=True)
+            cache.chmod(0o755)
+            for path in files:
+                path.write_text("old contents", encoding="utf-8")
+        for args in (
+            ("init", "--roundtable-id", "private", "--force"),
+            ("spawn", "private", "--brief-out", str(exported_brief)),
+            ("resolve", "private", "--decision", "Keep state private"),
+        ):
+            result = run_ctl("--cache-dir", str(cache), *args)
+            assert result.returncode == 0, result.stderr
+    finally:
+        os.umask(previous_umask)
+
+    if existing_state:
+        assert stat.S_IMODE(cache.stat().st_mode) == 0o755
+    else:
+        assert stat.S_IMODE(cache.stat().st_mode) == 0o700
+
+    for path in (rt_dir.parent, rt_dir):
+        assert stat.S_IMODE(path.stat().st_mode) == 0o700, path
+    for path in (*files, exported_brief):
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600, path
+    assert stat.S_IMODE(export_dir.stat().st_mode) == 0o755
+    assert set(rt_dir.iterdir()) == set(files)
+
+
+def test_spawn_does_not_bind_old_conversation_after_concurrent_init_force(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("roundtable_ctl_test_mod", SCRIPT_PATH)
+    assert spec is not None and spec.loader is not None
+    ctl = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ctl)
+    cache = tmp_path / "cache"
+    rt_id = "rt-reset-race"
+
+    class RacingOpener:
+        def open(self, req, timeout=10):
+            # While CreateConversation RPC is in flight, reset the ledger with init --force!
+            res = run_ctl(
+                "--cache-dir",
+                str(cache),
+                "init",
+                "--roundtable-id",
+                rt_id,
+                "--topic",
+                "Brand New Topic",
+                "--force",
+            )
+            assert res.returncode == 0, res.stderr
+
+            class FakeResp:
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_a):
+                    return False
+
+                def read(self):
+                    return b'{"conversation":{"id":"conv-stale-old-topic"}}'
+
+            return FakeResp()
+
+    monkeypatch.setenv("ANTIGRAVITY_LS_ADDRESS", "127.0.0.1:43210")
+    monkeypatch.setenv("ANTIGRAVITY_CSRF_TOKEN", "csrf-test")
+    monkeypatch.setattr(ctl.urllib.request, "build_opener", lambda *_a, **_kw: RacingOpener())
+
+    args = ctl.build_parser().parse_args(
+        ["--cache-dir", str(cache), "spawn", "--roundtable-id", rt_id, "--topic", "Old Topic", "--json"]
+    )
+    rc = ctl.cmd_spawn(args, cache)
+    assert rc == 0
+    captured = capsys.readouterr()
+    out = json.loads(captured.out)
+    assert out["spawn_mode"] == "rpc"
+    assert out["conversation_id"] == "conv-stale-old-topic"
+    assert out["ledger_bound"] is False
+    assert "reset" in captured.err.lower()
+
+    latest = json.loads((cache / "roundtables" / rt_id / "ledger.json").read_text(encoding="utf-8"))
+    assert latest["topic"] == "Brand New Topic"
+    assert latest["conversation_id"] is None
+
+    # Even if the stale Conversation runs its emitted handoff `show --conversation-id ... --expected-generation ...`,
+    # the generation guard refuses to overwrite the reset ledger!
+    brief_text = Path(out["handoff_brief"]).read_text(encoding="utf-8")
+    m = re.search(r"--expected-generation\s+([A-Za-z0-9_-]+)", brief_text)
+    assert m is not None, "handoff_brief must embed --expected-generation guard"
+    stale_gen = m.group(1)
+    stale_show = run_ctl(
+        "--cache-dir",
+        str(cache),
+        "show",
+        "--roundtable-id",
+        rt_id,
+        "--conversation-id",
+        "conv-stale-old-topic",
+        "--expected-generation",
+        stale_gen,
+    )
+    assert stale_show.returncode == 1
+    assert "newer generation" in stale_show.stderr
+    after_stale = json.loads((cache / "roundtables" / rt_id / "ledger.json").read_text(encoding="utf-8"))
+    assert after_stale["topic"] == "Brand New Topic"
+    assert after_stale["conversation_id"] is None
+    assert after_stale["conversation_id_aliases"] == []
+
+    # Same generation guard blocks stale `resolve --expected-generation` from resolving the reset ledger!
+    stale_resolve = run_ctl(
+        "--cache-dir",
+        str(cache),
+        "resolve",
+        "--roundtable-id",
+        rt_id,
+        "--expected-generation",
+        stale_gen,
+        "--decision",
+        "Stale decision",
+    )
+    assert stale_resolve.returncode == 1
+    assert "newer generation" in stale_resolve.stderr
+    after_stale_res = json.loads((cache / "roundtables" / rt_id / "ledger.json").read_text(encoding="utf-8"))
+    assert after_stale_res["status"] == "active"
+    assert after_stale_res["locked_decisions"] == []
+
+
 def test_default_cache_root_respects_xdg_and_home_and_uses_stdlib_only(
     tmp_path: Path,
 ) -> None:
     # Verify pure Python 3.9+ standard-library imports only
-    tree = ast.parse(SCRIPT_PATH.read_text(encoding="utf-8"), filename=str(SCRIPT_PATH))
+    tree = ast.parse(
+        SCRIPT_PATH.read_text(encoding="utf-8"), filename=str(SCRIPT_PATH), feature_version=(3, 9),
+    )
     imported_roots: set[str] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -1356,8 +1591,8 @@ def test_brief_templates_and_skills_enforce_anti_recursion_and_plain_language_sy
     )
     assert rot_res.returncode == 0, rot_res.stderr
     seed_summary = json.loads(rot_res.stdout)["seed_summary"]
-    assert re.search(r"do not invoke.*`agy`", seed_summary, flags=re.IGNORECASE)
-    assert "complete, natural sentences" in seed_summary.lower()
+    assert re.search(r"严禁调用.*`agy`", seed_summary)
+    assert "人话" in seed_summary and "file:line" in seed_summary
 
     sp_res = run_ctl(
         "--cache-dir",
@@ -1374,8 +1609,39 @@ def test_brief_templates_and_skills_enforce_anti_recursion_and_plain_language_sy
     handoff_md = (
         cache_dir / "roundtables" / "rt-human-prose-spawn" / "handoff_brief.md"
     ).read_text(encoding="utf-8")
-    assert re.search(r"do not invoke.*`agy`", handoff_md, flags=re.IGNORECASE)
-    assert "plain-language" in handoff_md.lower() or "plain language" in handoff_md.lower()
+    assert re.search(r"严禁调用.*`agy`", handoff_md)
+    assert "人话" in handoff_md
+
+    # English topic renders matching English templates with anti-recursion and plain-language synthesis
+    sp_en = run_ctl(
+        "--cache-dir",
+        str(cache_dir),
+        "spawn",
+        "--roundtable-id",
+        "rt-en-prose-spawn",
+        "--topic",
+        "Cache eviction trade-offs",
+        "--question",
+        "Compare age TTL vs count LRU",
+    )
+    assert sp_en.returncode == 0, sp_en.stderr
+    handoff_en = (
+        cache_dir / "roundtables" / "rt-en-prose-spawn" / "handoff_brief.md"
+    ).read_text(encoding="utf-8")
+    assert re.search(r"do not invoke.*`agy`", handoff_en, flags=re.IGNORECASE)
+    assert "plain-language" in handoff_en.lower() or "plain language" in handoff_en.lower()
+    rot_en = run_ctl(
+        "--cache-dir",
+        str(cache_dir),
+        "rotate-check",
+        "--roundtable-id",
+        "rt-en-prose-spawn",
+        "--json",
+    )
+    assert rot_en.returncode == 0, rot_en.stderr
+    seed_en = json.loads(rot_en.stdout)["seed_summary"]
+    assert re.search(r"do not invoke.*`agy`", seed_en, flags=re.IGNORECASE)
+    assert "file:line" in seed_en
 
     rt_skill = SKILL_MD_PATH.read_text(encoding="utf-8")
     assert "verbatim" not in rt_skill.lower(), (
@@ -1400,6 +1666,204 @@ def test_brief_templates_and_skills_enforce_anti_recursion_and_plain_language_sy
     assert re.search(r"do not invoke.*`agy`", delegate_skill, flags=re.IGNORECASE), (
         "codex-delegate SKILL.md must guard delegated prompts against recursive agy/codex CLI invocation"
     )
+
+
+def test_roundtable_protocol_scales_investigation_with_bounded_subtracks_and_gap_fill(
+    tmp_path: Path,
+) -> None:
+    rt_skill = SKILL_MD_PATH.read_text(encoding="utf-8")
+
+    # 1. Complexity-tiered investigation: narrow direct lookup vs broad 2-3 non-overlapping sub-questions
+    assert re.search(r"2(?:–|-|\s+to\s+)3\s+non-overlapping\s+sub-questions", rt_skill, flags=re.IGNORECASE), (
+        "SKILL.md must cap broad/multi-module decomposition at 2-3 non-overlapping sub-questions on high-thinking models"
+    )
+    assert re.search(r"8(?:–|-|\s+to\s+)12\b", rt_skill), (
+        "SKILL.md must bound parallel subagent tracks to 8-12 tool steps so tracks return partial findings + gaps instead of looping"
+    )
+    assert "research" in rt_skill and "browser" in rt_skill, (
+        "SKILL.md must route local code tracks to offline `research` subagents and live web pages to `browser` / host search"
+    )
+    assert "straggler" in rt_skill.lower() or "stalled" in rt_skill.lower(), (
+        "SKILL.md must instruct cancelling stalled straggler tracks once peer tracks complete"
+    )
+
+    # 2. Keep Codex on a single Codex Thread (no nested subagent fan-out inside codex exec)
+    #    and preserve user's active language rather than demolab's Simplified Technical English rule
+    assert "simplified technical english" not in rt_skill.lower(), (
+        "SKILL.md must preserve user conversation language rather than importing English-only synthesis mandates"
+    )
+
+    # 3. Explicit 1-pass gap fill for shared blind spots alongside Backstage Cross-Check
+    assert re.search(r"(?:1|one)[- ]pass.*gap|1\s+targeted\s+(?:follow-up|gap[- ]fill)\s+pass", rt_skill, flags=re.IGNORECASE), (
+        "SKILL.md must include at most 1 targeted gap-fill pass to close cheaply verifiable shared blind spots"
+    )
+
+    # 4. Dedicated spawned Conversation handoff_brief.md also carries tiered decomposition & gap-fill guidance
+    cache_dir = tmp_path / "cache"
+    sp_res = run_ctl(
+        "--cache-dir",
+        str(cache_dir),
+        "spawn",
+        "--roundtable-id",
+        "rt-tiered-research",
+        "--topic",
+        "Cross-module checkpointing and recovery",
+        "--question",
+        "Compare checkpoint state layout across trainer, dataloader, and evaluator",
+    )
+    assert sp_res.returncode == 0, sp_res.stderr
+    handoff_md = (
+        cache_dir / "roundtables" / "rt-tiered-research" / "handoff_brief.md"
+    ).read_text(encoding="utf-8")
+    assert re.search(r"2(?:–|-|\s+to\s+)3\s+non-overlapping\s+sub-questions", handoff_md, flags=re.IGNORECASE)
+    assert re.search(r"gap[- ]fill", handoff_md, flags=re.IGNORECASE)
+
+
+def test_roundtable_ctl_upserts_keyed_decisions_preserves_claims_boundaries_and_renders_zh_templates(
+    tmp_path: Path,
+) -> None:
+    cache_dir = tmp_path / "cache"
+
+    # 1. Spawn a Chinese roundtable with explicit question, scope guardrails, and evidence:
+    #    language auto-detects as 'zh', rendering clean Chinese templates while preserving runnable CLI commands
+    sp_res = run_ctl(
+        "--cache-dir",
+        str(cache_dir),
+        "spawn",
+        "--roundtable-id",
+        "rt-zh-audit",
+        "--topic",
+        "第 3.1 节架构精简",
+        "--question",
+        "第 3.1 节应该拆三级小节还是平铺四段？",
+        "--evidence",
+        "docs/spec.md:120-147",
+        "--scope",
+        "严格只读，绝不打开 test.h5",
+    )
+    assert sp_res.returncode == 0, sp_res.stderr
+
+    rt_dir = cache_dir / "roundtables" / "rt-zh-audit"
+    ledger_init = json.loads((rt_dir / "ledger.json").read_text(encoding="utf-8"))
+    assert ledger_init["language"] == "zh"
+    assert ledger_init["core_question"] == "第 3.1 节应该拆三级小节还是平铺四段？"
+    assert "严格只读，绝不打开 test.h5" in ledger_init["scope_guardrails"]
+
+    handoff_md = (rt_dir / "handoff_brief.md").read_text(encoding="utf-8")
+    assert "## 核心问题与背景" in handoff_md
+    assert "## 范围与只读护栏" in handoff_md
+    assert "严格只读，绝不打开 test.h5" in handoff_md
+    assert "`agy`" in handoff_md
+
+    # 2. Keyed-prefix upsert: revising bare D1 or provenance-tagged `[Grounded: ...] D1:` replaces old entries
+    up1 = run_ctl(
+        "--cache-dir",
+        str(cache_dir),
+        "update",
+        "--roundtable-id",
+        "rt-zh-audit",
+        "--add-claim",
+        "H1: 平铺四段在单臂测试下可减少 30% 冗余字数",
+        "--add-decision",
+        "[Grounded: old.py:1] D1: 平铺为 3 个自然段",
+        "--add-decision",
+        "D2: 取消原表 3-1",
+        "--add-guardrail",
+        "G1: 绝不打开 test.h5",
+        "--add-scope",
+        "G1: 仅修改 docs/spec.md",
+        "--add-verify",
+        "pytest -v 全部通过",
+    )
+    assert up1.returncode == 0, up1.stderr
+
+    up2 = run_ctl(
+        "--cache-dir",
+        str(cache_dir),
+        "update",
+        "--roundtable-id",
+        "rt-zh-audit",
+        "--add-decision",
+        "[Grounded: new.py:2] D1: 平铺为 4 个自然段并配 2 幅静态图",
+    )
+    assert up2.returncode == 0, up2.stderr
+
+    ledger_mid = json.loads((rt_dir / "ledger.json").read_text(encoding="utf-8"))
+    assert ledger_mid["locked_decisions"] == [
+        "[Grounded: new.py:2] D1: 平铺为 4 个自然段并配 2 幅静态图",
+        "D2: 取消原表 3-1",
+    ], f"Keyed decision D1 with provenance tag must be upserted in place, got {ledger_mid['locked_decisions']}"
+
+    ledger_md = (rt_dir / "ledger.md").read_text(encoding="utf-8")
+    assert "## 1. 已核实事实" in ledger_md
+    assert "## 2. 可证伪技术判断" in ledger_md
+
+    # Default `show` recovery path exposes core_question, scope_guardrails, affected_scope, and verification_criteria
+    show_zh = run_ctl("--cache-dir", str(cache_dir), "show", "--roundtable-id", "rt-zh-audit")
+    assert show_zh.returncode == 0, show_zh.stderr
+    assert "第 3.1 节应该拆三级小节还是平铺四段？" in show_zh.stdout
+    assert "G1: 绝不打开 test.h5" in show_zh.stdout
+    assert "G1: 仅修改 docs/spec.md" in show_zh.stdout
+    assert "pytest -v 全部通过" in show_zh.stdout
+
+    # 3. rotate-check seed_summary preserves core_question, scope_guardrails & affected_scope separately (no G1 collision!)
+    rot_res = run_ctl(
+        "--cache-dir",
+        str(cache_dir),
+        "rotate-check",
+        "--roundtable-id",
+        "rt-zh-audit",
+        "--json",
+    )
+    assert rot_res.returncode == 0, rot_res.stderr
+    seed_summary = json.loads(rot_res.stdout)["seed_summary"]
+    assert "第 3.1 节应该拆三级小节还是平铺四段？" in seed_summary
+    assert "G1: 绝不打开 test.h5" in seed_summary
+    assert "G1: 仅修改 docs/spec.md" in seed_summary
+    assert "pytest -v 全部通过" in seed_summary
+    assert "`agy`" in seed_summary
+
+    # 4. resolve preserves scope_guardrails in Resolution Brief, upserts D1 cleanly, and never misclassifies H1 as rejected
+    res_resolve = run_ctl(
+        "--cache-dir",
+        str(cache_dir),
+        "resolve",
+        "--roundtable-id",
+        "rt-zh-audit",
+        "--decision",
+        "D1: 最终定稿为 4 段正文 + 2 幅静态图",
+    )
+    assert res_resolve.returncode == 0, res_resolve.stderr
+    brief_md = (rt_dir / "resolution_brief.md").read_text(encoding="utf-8")
+    assert brief_md.count("D1:") == 1
+    assert "D1: 最终定稿为 4 段正文 + 2 幅静态图" in brief_md
+    assert "平铺为 3 个自然段" not in brief_md
+    assert "## 范围与硬性约束" in brief_md
+    assert "G1: 绝不打开 test.h5" in brief_md
+    assert "## 已否决方案与依据" in brief_md
+    # H1 is a technical claim/hypothesis in its own top-level ## section, NEVER inside ## 已否决方案与依据
+    h2_sections = {
+        sec.splitlines()[0].strip(): sec
+        for sec in re.split(r"(?m)^## ", brief_md)[1:]
+        if sec.strip()
+    }
+    assert "已否决方案与依据" in h2_sections
+    assert "已评估或待核验的技术判断" in h2_sections
+    assert "H1:" not in h2_sections["已否决方案与依据"]
+    assert "H1: 平铺四段在单臂测试下可减少 30% 冗余字数" in h2_sections["已评估或待核验的技术判断"]
+
+    # Resolved ledger.md renders "all resolved" rather than misleading "none yet" for open trade-offs
+    resolved_zh_ledger = (rt_dir / "ledger.md").read_text(encoding="utf-8")
+    assert "_（已全部结案）_" in resolved_zh_ledger
+
+    init_en = run_ctl("--cache-dir", str(cache_dir), "init", "--roundtable-id", "rt-en-res", "--topic", "Lock check")
+    assert init_en.returncode == 0
+    assert run_ctl("--cache-dir", str(cache_dir), "resolve", "--roundtable-id", "rt-en-res", "--decision", "D1: Keep").returncode == 0
+    resolved_en_ledger = (cache_dir / "roundtables" / "rt-en-res" / "ledger.md").read_text(encoding="utf-8")
+    assert "_(all resolved)_" in resolved_en_ledger
+
+
+
 
 
 

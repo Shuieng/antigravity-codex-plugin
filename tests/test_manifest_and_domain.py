@@ -146,9 +146,11 @@ def test_adrs_record_cli_companion_and_roundtable_invariants() -> None:
     adr_dir = REPO_ROOT / "docs" / "adr"
     adr_0001 = adr_dir / "0001-cli-companion-over-sync-mcp.md"
     adr_0002 = adr_dir / "0002-evidence-gated-roundtable-and-fresh-review.md"
+    adr_0003 = adr_dir / "0003-pair-complementary-models-with-foreground-human-mediation.md"
 
     assert adr_0001.is_file(), "ADR 0001 must exist"
     assert adr_0002.is_file(), "ADR 0002 must exist"
+    assert adr_0003.is_file(), "ADR 0003 must exist"
 
     text_1 = adr_0001.read_text(encoding="utf-8").strip()
     assert text_1.startswith("# ")
@@ -164,6 +166,13 @@ def test_adrs_record_cli_companion_and_roundtable_invariants() -> None:
     assert "--fresh" in text_2
     non_empty_2 = [ln for ln in text_2.splitlines() if ln.strip()]
     assert 2 <= len(non_empty_2) <= 20, "ADR 0002 must stay concise"
+
+    text_3 = adr_0003.read_text(encoding="utf-8").strip()
+    assert text_3.startswith("# ")
+    assert "Conversation" in text_3 and "Codex Thread" in text_3
+    assert "plain-language" in text_3.lower()
+    non_empty_3 = [ln for ln in text_3.splitlines() if ln.strip()]
+    assert 2 <= len(non_empty_3) <= 20, "ADR 0003 must stay concise"
 
 
 def test_always_on_routing_rule_has_no_frontmatter_and_fits_three_line_budget() -> None:
@@ -181,6 +190,77 @@ def test_always_on_routing_rule_has_no_frontmatter_and_fits_three_line_budget() 
     assert "codex-delegate" in raw
     assert "codex-roundtable" in raw
     assert "MCP" in raw
+    assert "second-opinion" in raw.lower() or "stubborn" in raw.lower(), (
+        "rules/AGENTS.md must route proactive lightweight second-opinion checks rather than waiting only for explicit 'Codex' mentions"
+    )
+
+
+def test_github_showcase_assets_community_docs_and_ci_matrix_stay_aligned() -> None:
+    import struct
+
+    manifest = json.loads((REPO_ROOT / "plugin.json").read_text(encoding="utf-8"))
+    version = manifest["version"]
+    version_tag = f"v{version}"
+
+    assets_dir = REPO_ROOT / ".github" / "assets"
+    expected_svgs = (
+        "hero-light.svg",
+        "hero-dark.svg",
+        "workflow-light.svg",
+        "workflow-dark.svg",
+        "architecture-light.svg",
+        "architecture-dark.svg",
+        "social-preview.svg",
+    )
+    for svg_name in expected_svgs:
+        svg_path = assets_dir / svg_name
+        assert svg_path.is_file(), f"Missing showcase asset: {svg_name}"
+        raw = svg_path.read_text(encoding="utf-8")
+        root = ET.fromstring(raw)
+        assert root.tag.endswith("svg")
+        assert "03:00 KILLED" not in raw, f"Stale v0.1 timeout copy left in {svg_name}"
+        assert "pytest: 45 passed" not in raw, f"Stale test count left in {svg_name}"
+
+    for versioned_svg in ("hero-light.svg", "hero-dark.svg", "social-preview.svg"):
+        raw = (assets_dir / versioned_svg).read_text(encoding="utf-8")
+        assert version_tag in raw, f"{versioned_svg} must match plugin.json version {version_tag}"
+        assert "plain" in raw.lower() and "complementary" in raw.lower()
+
+    social_png = assets_dir / "social-preview.png"
+    assert social_png.is_file(), "social-preview.png must exist"
+    png_bytes = social_png.read_bytes()
+    assert png_bytes[:8] == b"\x89PNG\r\n\x1a\n"
+    width, height = struct.unpack(">II", png_bytes[16:24])
+    assert (width, height) == (1280, 640)
+
+    community_docs = (
+        REPO_ROOT / "CHANGELOG.md",
+        REPO_ROOT / "CONTRIBUTING.md",
+        REPO_ROOT / "SECURITY.md",
+        REPO_ROOT / ".github" / "PULL_REQUEST_TEMPLATE.md",
+        REPO_ROOT / ".github" / "ISSUE_TEMPLATE" / "config.yml",
+        REPO_ROOT / ".github" / "ISSUE_TEMPLATE" / "bug_report.yml",
+        REPO_ROOT / ".github" / "ISSUE_TEMPLATE" / "feature_request.yml",
+    )
+    for doc in community_docs:
+        assert doc.is_file(), f"Missing community file: {doc.relative_to(REPO_ROOT)}"
+        text = doc.read_text(encoding="utf-8")
+        assert str(Path.home()) not in text
+        assert "/home/" not in text
+        assert "/Users/" not in text
+
+    changelog_text = (REPO_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    assert f"## [{version}]" in changelog_text, f"CHANGELOG.md must document version {version}"
+
+    ci_text = (REPO_ROOT / ".github" / "workflows" / "test.yml").read_text(encoding="utf-8")
+    for py_ver in ('"3.9"', '"3.11"', '"3.12"', '"3.13"'):
+        assert py_ver in ci_text, f"CI workflow must test Python {py_ver}"
+
+    for readme_name in ("README.md", "README.zh-CN.md"):
+        readme_text = (REPO_ROOT / readme_name).read_text(encoding="utf-8")
+        for link in ("CHANGELOG.md", "CONTRIBUTING.md", "SECURITY.md", "last_message.md"):
+            assert link in readme_text, f"{readme_name} must reference {link}"
+
 
 
 

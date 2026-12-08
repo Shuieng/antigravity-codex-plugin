@@ -1,16 +1,34 @@
 from __future__ import annotations
 
 import ast
+import errno
+import io
 import json
 import os
 import shutil
+import signal
 import stat
 import subprocess
 import sys
+import time
 from pathlib import Path
+
+import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPT_PATH = REPO_ROOT / "skills" / "codex-delegate" / "scripts" / "codex_run.py"
+
+
+@pytest.fixture
+def fake_runner_env(tmp_path):
+    fake = make_fake_codex(tmp_path / "bin" / "codex")
+    return {
+        "HOME": str(tmp_path / "home"),
+        "PATH": str(fake.parent),
+        "CODEX_BIN": str(fake),
+        "CODEX_DELEGATE_CACHE_DIR": str(tmp_path / "cache"),
+        "FAKE_CODEX_CAPTURE": str(tmp_path / "argv.json"),
+    }
 
 
 def write_executable(path: Path, content: str) -> Path:
@@ -201,7 +219,79 @@ def test_status_reports_proxy_wrapper_underlying_binary_and_config_defaults(tmp_
     assert cfg["approval_policy"] == "never"
 
 
-def make_fake_codex(bin_path: Path) -> Path:
+_FAKE_CODEX_ARGS = """
+def parse_exec(argv):
+    # Validate the subset of the upstream CLI used by the delegation runner.
+    def invalid(message):
+        sys.exit("invalid fake Codex invocation: " + message)
+
+    if not argv or argv[0] != "exec":
+        invalid("expected exec")
+    aliases = {
+        "-C": "--cd", "-s": "--sandbox", "-m": "--model", "-i": "--image",
+        "-c": "--config", "-o": "--output-last-message", "--experimental-json": "--json",
+    }
+    common = {"--config", "--model", "--output-last-message"}
+    switch = {"--json", "--skip-git-repo-check"}
+    values_by_scope = {
+        "exec": {"--cd", "--sandbox", "--color", "--add-dir", "--image"},
+        "resume": {"--image"},
+        "fork": {"--image"},
+        "review": {"--base", "--commit", "--title"},
+    }
+    switches_by_scope = {
+        "exec": set(), "resume": {"--last", "--all"}, "fork": set(), "review": {"--uncommitted"},
+    }
+    choices = {"--color": {"auto", "always", "never"}, "--sandbox": {"read-only", "workspace-write"}}
+    repeated = {"--config", "--add-dir", "--image"}
+
+    scope = "exec"
+    positionals = []
+    seen = {}
+    args = iter(argv[1:])
+    for arg in args:
+        if scope == "exec" and not positionals and arg in ("resume", "fork", "review"):
+            scope = arg
+            continue
+        if arg == "-" or not arg.startswith("-"):
+            positionals.append(arg)
+            continue
+        option = aliases.get(arg, arg)
+        if option in seen and option not in repeated:
+            invalid("duplicate option " + arg)
+        if option in common or option in values_by_scope[scope]:
+            value = next(args, "")
+            if not value or value.startswith("-"):
+                invalid("missing value for " + arg)
+            if option in choices and value not in choices[option]:
+                invalid("invalid value for " + arg)
+            if option == "--config" and "=" not in value:
+                invalid("expected key=value after " + arg)
+            seen[option] = value
+        elif option in switch or option in switches_by_scope[scope]:
+            seen[option] = True
+        else:
+            invalid(arg + " is invalid for " + scope)
+
+    if scope == "review":
+        targets = sum(option in seen for option in ("--uncommitted", "--base", "--commit"))
+        if (positionals not in ([], ["-"])) or targets + bool(positionals) != 1:
+            invalid("review requires exactly one target or stdin prompt")
+        if "--title" in seen and "--commit" not in seen:
+            invalid("--title requires --commit")
+    elif scope == "exec" or "--last" in seen:
+        if positionals != ["-"]:
+            invalid("expected a stdin prompt")
+    elif len(positionals) != 2 or positionals[0] == "-" or positionals[1] != "-":
+        invalid("expected a thread id and stdin prompt")
+
+    if "--json" not in seen or "--output-last-message" not in seen:
+        invalid("expected JSON events and a last-message file")
+    return seen["--output-last-message"], seen.get("--cd")
+"""
+
+
+def make_fake_codex(bin_path: Path, *, before_response: str = "") -> Path:
     """Create a realistic fake codex CLI shim controlled via FAKE_CODEX_* env vars."""
     script = f"""#!{sys.executable}
 import json
@@ -211,21 +301,15 @@ import sys
 import time
 from pathlib import Path
 
+{_FAKE_CODEX_ARGS}
 argv = sys.argv[1:]
-if "--version" in argv:
+if argv == ["--version"]:
     print("codex-cli 0.172.0-fake")
     sys.exit(0)
 
+out_file, cwd_override = parse_exec(argv)
 capture_path = os.environ.get("FAKE_CODEX_CAPTURE")
 stdin_data = sys.stdin.read() if not sys.stdin.isatty() else ""
-
-out_file = None
-cwd_override = None
-for idx, arg in enumerate(argv):
-    if arg in ("-o", "--output-last-message") and idx + 1 < len(argv):
-        out_file = argv[idx + 1]
-    elif arg in ("-C", "--cd") and idx + 1 < len(argv):
-        cwd_override = argv[idx + 1]
 
 effective_dir = Path(cwd_override) if cwd_override else Path(os.getcwd())
 
@@ -238,6 +322,7 @@ if capture_path:
                 "effective_dir": str(effective_dir),
                 "stdin": stdin_data,
                 "out_file": out_file,
+                "out_file_mode": Path(out_file).stat().st_mode & 0o777 if Path(out_file).is_file() else None,
             }},
             ensure_ascii=False,
         ),
@@ -259,6 +344,8 @@ sleep_sec = float(os.environ.get("FAKE_CODEX_SLEEP_SECONDS", "0"))
 if sleep_sec > 0:
     time.sleep(sleep_sec)
 
+{before_response}
+
 stderr_msg = os.environ.get("FAKE_CODEX_STDERR", "\\x1b[36mReading repository files...\\x1b[0m\\n")
 if stderr_msg:
     sys.stderr.write(stderr_msg)
@@ -273,7 +360,18 @@ if body_file:
 
 if exit_code != 0:
     err_text = os.environ.get("FAKE_CODEX_ERROR_EVENT", "Simulated upstream failure")
+    mid_msg = os.environ.get("FAKE_CODEX_EVENTS_MESSAGE", "")
     print(json.dumps({{"type": "thread.started", "thread_id": thread_id}}), flush=True)
+    if mid_msg:
+        print(
+            json.dumps(
+                {{
+                    "type": "item.completed",
+                    "item": {{"id": "item_mid", "type": "agent_message", "text": mid_msg}},
+                }}
+            ),
+            flush=True,
+        )
     print(json.dumps({{"type": "turn.failed", "error": {{"message": err_text}}}}), flush=True)
     sys.exit(exit_code)
 
@@ -290,15 +388,16 @@ print(
     ),
     flush=True,
 )
-print(
-    json.dumps(
-        {{
-            "type": "turn.completed",
-            "usage": {{"input_tokens": 1240, "cached_input_tokens": 800, "output_tokens": 95}},
-        }}
-    ),
-    flush=True,
-)
+if os.environ.get("FAKE_CODEX_SKIP_TURN_COMPLETED") != "1":
+    print(
+        json.dumps(
+            {{
+                "type": "turn.completed",
+                "usage": {{"input_tokens": 1240, "cached_input_tokens": 800, "output_tokens": 95}},
+            }}
+        ),
+        flush=True,
+    )
 sys.exit(0)
 """
     return write_executable(bin_path, script)
@@ -1355,21 +1454,22 @@ def test_review_supports_targets_defaults_to_uncommitted_and_enforces_mutual_exc
     assert "--uncommitted" in post_rev
     assert "-" not in post_rev
 
-    # 2. `--base` + `--title`
-    res_base = run_cli(["review", "--cwd", str(repo_dir), "--base", "main", "--title", "Feat PR"], env=env)
+    # 2. `--base`
+    res_base = run_cli(["review", "--cwd", str(repo_dir), "--base", "main"], env=env)
     assert res_base.returncode == 0, res_base.stderr
     argv_base = json.loads(capture_file.read_text(encoding="utf-8"))["argv"]
     assert "--base" in argv_base and argv_base[argv_base.index("--base") + 1] == "main"
-    assert "--title" in argv_base and argv_base[argv_base.index("--title") + 1] == "Feat PR"
     assert "--uncommitted" not in argv_base
 
-    # 3. `--commit <sha>`
-    res_commit = run_cli(["review", "--cwd", str(repo_dir), "--commit", "deadbeef"], env=env)
+    # 3. `--commit <sha>` + `--title`
+    res_commit = run_cli(["review", "--cwd", str(repo_dir), "--commit", "deadbeef", "--title", "Feat PR"], env=env)
     assert res_commit.returncode == 0, res_commit.stderr
     argv_commit = json.loads(capture_file.read_text(encoding="utf-8"))["argv"]
     assert "--commit" in argv_commit and argv_commit[argv_commit.index("--commit") + 1] == "deadbeef"
 
-    # 4. Custom review prompt (via stdin or --prompt) passes `-` without `--uncommitted`
+    assert "--title" in argv_commit and argv_commit[argv_commit.index("--title") + 1] == "Feat PR"
+
+    # 4. Custom review prompt (via stdin or --prompt-file) passes `-` without `--uncommitted`
     res_custom = run_cli(["review", "--cwd", str(repo_dir)], env=env, input_text="Audit error handling")
     assert res_custom.returncode == 0, res_custom.stderr
     cap_custom = json.loads(capture_file.read_text(encoding="utf-8"))
@@ -1497,6 +1597,7 @@ _PY39_STDLIB_FALLBACK = frozenset(
         "__future__",
         "argparse",
         "ast",
+        "codecs",
         "contextlib",
         "datetime",
         "errno",
@@ -1524,6 +1625,7 @@ _PY39_STDLIB_FALLBACK = frozenset(
         "textwrap",
         "threading",
         "time",
+        "traceback",
         "typing",
         "urllib",
         "uuid",
@@ -1541,27 +1643,28 @@ def _stdlib_module_names() -> frozenset[str]:
     return _PY39_STDLIB_FALLBACK
 
 
-def _collect_import_roots(node: ast.AST) -> set[str]:
-    roots: set[str] = set()
-    for child in ast.walk(node):
-        if isinstance(child, ast.Import):
-            for alias in child.names:
-                roots.add(alias.name.split(".")[0])
-        elif isinstance(child, ast.ImportFrom) and child.module and child.level == 0:
-            roots.add(child.module.split(".")[0])
-    return roots
+def _iter_try_body_imports(stmts: list[ast.stmt]) -> list[ast.AST]:
+    found: list[ast.AST] = []
+    for stmt in stmts:
+        if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+            found.append(stmt)
+        elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        else:
+            for child in ast.iter_child_nodes(stmt):
+                if isinstance(child, ast.stmt):
+                    found.extend(_iter_try_body_imports([child]))
+    return found
 
 
 def test_delegate_skill_md_and_runner_stdlib_contract() -> None:
-    import ast
     import re
 
     # 1. Verify codex_run.py uses strictly Python 3.9+ stdlib modules and never exposes sandbox-bypass flags
     source = SCRIPT_PATH.read_text(encoding="utf-8")
     tree = ast.parse(source, filename=str(SCRIPT_PATH), feature_version=(3, 9))
-    imported_roots = _collect_import_roots(tree)
 
-    guarded_optional_imports: set[str] = set()
+    guarded_import_ids: set[int] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Try):
             catches_import_error = any(
@@ -1577,14 +1680,31 @@ def test_delegate_skill_md_and_runner_stdlib_contract() -> None:
                 for h in node.handlers
             )
             if catches_import_error:
-                for stmt in node.body:
-                    guarded_optional_imports.update(_collect_import_roots(stmt))
+                for imp in _iter_try_body_imports(node.body):
+                    guarded_import_ids.add(id(imp))
 
-    allowed_optional = guarded_optional_imports & _OPTIONAL_PY311_STDLIB
-    non_stdlib = imported_roots - (_stdlib_module_names() | allowed_optional)
-    assert not non_stdlib, f"Third-party imports forbidden in codex_run.py: {non_stdlib}"
-    assert not (imported_roots - (_PY39_STDLIB_FALLBACK | allowed_optional)), (
-        f"Imports must also exist in Python 3.9 fallback set: {imported_roots - (_PY39_STDLIB_FALLBACK | allowed_optional)}"
+    stdlib_names = _stdlib_module_names()
+    disallowed_non_stdlib: set[str] = set()
+    disallowed_py39: set[str] = set()
+    for node in ast.walk(tree):
+        is_guarded = id(node) in guarded_import_ids
+        if isinstance(node, ast.Import):
+            roots = [alias.name.split(".")[0] for alias in node.names]
+        elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
+            roots = [node.module.split(".")[0]]
+        else:
+            continue
+        for root in roots:
+            if is_guarded and root in _OPTIONAL_PY311_STDLIB:
+                continue
+            if root not in stdlib_names:
+                disallowed_non_stdlib.add(root)
+            if root not in _PY39_STDLIB_FALLBACK:
+                disallowed_py39.add(root)
+
+    assert not disallowed_non_stdlib, f"Third-party imports forbidden in codex_run.py: {disallowed_non_stdlib}"
+    assert not disallowed_py39, (
+        f"Imports must also exist in Python 3.9 fallback set: {disallowed_py39}"
     )
     assert "--dangerously-bypass-approvals-and-sandbox" not in source
 
@@ -1616,9 +1736,24 @@ def test_delegate_skill_md_and_runner_stdlib_contract() -> None:
     for banned in ("Codex session", "MCP session", "chat window", "host session"):
         assert banned.lower() not in body.lower(), f"Avoid non-canonical glossary synonym {banned!r}"
 
-    # All 8 subcommands documented
-    for subcmd in ("status", "start", "reply", "fork", "review", "adversarial-review", "cancel", "cleanup"):
+    # All 9 subcommands documented (including live `runs` progress probe)
+    for subcmd in ("status", "runs", "start", "reply", "fork", "review", "adversarial-review", "cancel", "cleanup"):
         assert subcmd in body, f"SKILL.md must document `{subcmd}` subcommand"
+
+    # ADR-0003 foreground mediation contract: downward context enrichment, partial-output guard,
+    # source verification/noise filtering, and plain-language causal synthesis
+    assert "partial=true" in body or "partial_output" in body, (
+        "codex-delegate SKILL.md must guard against treating partial/unfinished outputs as final verdicts"
+    )
+    assert "second-opinion" in raw.lower() or "stubborn" in raw.lower(), (
+        "codex-delegate SKILL.md must support lightweight second-opinion delegation without full roundtable ceremony"
+    )
+    assert "acceptance criteria" in body.lower() or "guardrail" in body.lower() or "boundaries" in body.lower(), (
+        "codex-delegate SKILL.md must require foreground context enrichment before launching Codex"
+    )
+    assert "false positive" in body.lower() or "filter" in body.lower(), (
+        "codex-delegate SKILL.md must instruct foreground verification and noise filtering before replying to the user"
+    )
 
     # Language rule, dynamic model/effort selection, async execution, and worktree diff-audit workflow
     assert "language" in body.lower()
@@ -1761,7 +1896,7 @@ def test_fork_write_creates_fresh_worktree_and_readonly_reply_resolves_prior_wor
     # 2. Read-only `reply <tid>` runs inside wt_a/pkg (seeing draft.py) while strictly enforcing read-only sandbox
     r_ro_tid = run_cli(
         ["reply", tid_a],
-        env=base_env,
+        env={**base_env, "CODEX_DELEGATE_MAX_SANDBOX": "read-only"},
         input_text="Inspect draft.py in read-only mode",
     )
     assert r_ro_tid.returncode == 0, r_ro_tid.stderr
@@ -2432,8 +2567,1990 @@ def test_fresh_memory_isolation_untracked_adversarial_review_and_security_harden
         finisher.wait(timeout=5)
 
 
-def test_status_parses_multiline_toml_arrays_and_fallback(tmp_path: Path) -> None:
-    """config.toml with multiline arrays and dates must parse cleanly on tomllib and fallback."""
+def test_runs_progress_probe_partial_output_markers_and_adversarial_review_language_contract(
+    tmp_path: Path,
+) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    fake_codex = make_fake_codex(home / ".local" / "bin" / "codex")
+    cache_dir = tmp_path / "cache"
+    capture_file = tmp_path / "capture.json"
+    repo_dir = init_git_repo(tmp_path / "repo")
+
+    env = {
+        "HOME": str(home),
+        "PATH": f"{fake_codex.parent}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+        "CODEX_DELEGATE_CACHE_DIR": str(cache_dir),
+        "FAKE_CODEX_CAPTURE": str(capture_file),
+    }
+
+    # 1. Normal succeeded run: stderr emits immediate startup locator; meta records output_source & partial_output=False
+    r_ok = run_cli(["start", "--cwd", str(repo_dir)], env=env, input_text="Inspect cleanly.")
+    assert r_ok.returncode == 0, r_ok.stderr
+    ok_rid = extract_run_id(r_ok.stdout)
+    assert f"run_id={ok_rid}" in r_ok.stderr and "meta=" in r_ok.stderr
+    assert "partial=true" not in r_ok.stdout
+    ok_meta = json.loads((cache_dir / "runs" / ok_rid / "meta.json").read_text(encoding="utf-8"))
+    assert ok_meta["output_source"] == "final_file"
+    assert ok_meta["partial_output"] is False
+
+    # 2. Failed run with intermediate agent message but no final -o file:
+    #    must set output_source='events_fallback', partial_output=True, and flag PARTIAL in envelope
+    env_fail = {
+        **env,
+        "FAKE_CODEX_SKIP_OUTPUT_FILE": "1",
+        "FAKE_CODEX_EXIT_CODE": "1",
+        "FAKE_CODEX_EVENTS_MESSAGE": "Still scanning src/app.py before crash...",
+    }
+    r_fail = run_cli(["start", "--cwd", str(repo_dir)], env=env_fail, input_text="Will crash mid-run.")
+    assert r_fail.returncode == 1
+    fail_rid = extract_run_id(r_fail.stdout)
+    assert "partial=true" in r_fail.stdout
+    assert "PARTIAL / UNFINISHED OUTPUT" in r_fail.stdout
+    assert "Still scanning src/app.py before crash..." in r_fail.stdout
+    fail_meta = json.loads((cache_dir / "runs" / fail_rid / "meta.json").read_text(encoding="utf-8"))
+    assert fail_meta["output_source"] == "events_fallback"
+    assert fail_meta["partial_output"] is True
+
+    # 3. `runs` subcommand lists recent runs, inspects a specific run_id, and flags live vs stale running state
+    #    Create a fake stale running entry with a dead PID to verify is_active=False
+    stale_rid = "20261130T000001Z-start-stale001"
+    stale_dir = cache_dir / "runs" / stale_rid
+    stale_dir.mkdir(parents=True, exist_ok=True)
+    (stale_dir / "meta.json").write_text(
+        json.dumps(
+            {
+                "run_id": stale_rid,
+                "subcommand": "start",
+                "status": "running",
+                "started_at": "2026-11-30T00:00:01Z",
+                "pid": 99999999,
+                "pid_start_id": "proc_starttime:0",
+                "runner_pid": 99999998,
+                "runner_start_id": "proc_starttime:0",
+                "progress": {"completed_commands": 3, "agent_messages": 1, "last_event_at": "2026-11-30T00:00:10Z"},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    r_list = run_cli(["runs", "--json"], env=env)
+    assert r_list.returncode == 0, r_list.stderr
+    runs_payload = json.loads(r_list.stdout)
+    by_id = {item["run_id"]: item for item in runs_payload["runs"]}
+    assert ok_rid in by_id and fail_rid in by_id and stale_rid in by_id
+    assert by_id[ok_rid]["partial_output"] is False
+    assert by_id[fail_rid]["partial_output"] is True
+    assert by_id[stale_rid]["is_active"] is False
+
+    r_active = run_cli(["runs", "--active", "--json"], env=env)
+    assert r_active.returncode == 0, r_active.stderr
+    assert json.loads(r_active.stdout)["runs"] == []
+
+    r_single = run_cli(["runs", ok_rid, "--json"], env=env)
+    assert r_single.returncode == 0, r_single.stderr
+    single_data = json.loads(r_single.stdout)
+    assert single_data["run"]["run_id"] == ok_rid
+
+    # 4. `adversarial-review` embeds <execution_rules> with auto-detected Chinese language, anti-recursion, and gap disclosure
+    zh_spec = tmp_path / "resolution_zh.md"
+    zh_spec.write_text("# 决议简报\n\n- D1: 保持零依赖架构\n", encoding="utf-8")
+    r_adv_zh = run_cli(
+        ["adversarial-review", "--cwd", str(repo_dir), "--spec", str(zh_spec), "--commit", "HEAD"],
+        env=env,
+    )
+    assert r_adv_zh.returncode == 0, r_adv_zh.stderr
+    captured = json.loads(capture_file.read_text(encoding="utf-8"))
+    stdin_xml = captured["stdin"]
+    assert "<execution_rules>" in stdin_xml
+    assert "Chinese" in stdin_xml
+    assert "`agy`" in stdin_xml
+    assert "gap" in stdin_xml.lower()
+
+    # Explicit --lang en overrides even if spec has CJK
+    r_adv_en = run_cli(
+        ["adversarial-review", "--cwd", str(repo_dir), "--spec", str(zh_spec), "--lang", "en", "--commit", "HEAD"],
+        env=env,
+    )
+    assert r_adv_en.returncode == 0, r_adv_en.stderr
+    captured_en = json.loads(capture_file.read_text(encoding="utf-8"))
+    assert "Write the entire review in English" in captured_en["stdin"]
+
+    # 5. Closed/broken stderr pipe during startup locator must NOT crash or leak the spawned Codex process
+    r_fd, w_fd = os.pipe()
+    os.close(r_fd)  # Immediately break the pipe so writing to w_fd raises BrokenPipeError
+    try:
+        proc_broken_err = subprocess.run(
+            [sys.executable, str(SCRIPT_PATH), "start", "--cwd", str(repo_dir)],
+            input="Verify broken stderr resilience.",
+            stdout=subprocess.PIPE,
+            stderr=w_fd,
+            text=True,
+            env=env,
+            timeout=15,
+            check=False,
+        )
+    finally:
+        os.close(w_fd)
+    assert proc_broken_err.returncode == 0
+    broken_rid = extract_run_id(proc_broken_err.stdout)
+    broken_meta = json.loads((cache_dir / "runs" / broken_rid / "meta.json").read_text(encoding="utf-8"))
+    assert broken_meta["status"] == "succeeded"
+
+    # 6. Exit code 0 with events_fallback but NO turn.completed and NO -o file must be conservatively flagged partial_output=True
+    env_incomplete_zero = {
+        **env,
+        "FAKE_CODEX_SKIP_OUT_FILE": "1",
+        "FAKE_CODEX_SKIP_TURN_COMPLETED": "1",
+        "FAKE_CODEX_RESPONSE": "Still checking caller sites...",
+    }
+    r_inc0 = run_cli(["start", "--cwd", str(repo_dir)], env=env_incomplete_zero, input_text="Exit 0 without completion.")
+    assert r_inc0.returncode == 0, r_inc0.stderr
+    inc0_rid = extract_run_id(r_inc0.stdout)
+    assert "partial=true" in r_inc0.stdout
+    assert "PARTIAL / UNFINISHED OUTPUT" in r_inc0.stdout
+    inc0_meta = json.loads((cache_dir / "runs" / inc0_rid / "meta.json").read_text(encoding="utf-8"))
+    assert inc0_meta["output_source"] == "events_fallback"
+    assert inc0_meta["partial_output"] is True
+
+    # 7. Finalizing runner (child pid already exited, identity-verified runner_pid still alive) stays is_active=True in `runs`
+    import importlib.util
+
+    spec_mod = importlib.util.spec_from_file_location("codex_run_active_mod", str(SCRIPT_PATH))
+    assert spec_mod and spec_mod.loader
+    mod = importlib.util.module_from_spec(spec_mod)
+    spec_mod.loader.exec_module(mod)
+
+    fin_rid = "20261201T120000Z-start-finaliz1"
+    fin_dir = cache_dir / "runs" / fin_rid
+    fin_dir.mkdir(parents=True, exist_ok=True)
+    (fin_dir / "meta.json").write_text(
+        json.dumps(
+            {
+                "run_id": fin_rid,
+                "subcommand": "start",
+                "status": "running",
+                "started_at": "2026-12-01T12:00:00Z",
+                "pid": 99999999,
+                "pid_start_id": "proc_starttime:0",
+                "runner_pid": os.getpid(),
+                "runner_start_id": mod.get_process_start_id(os.getpid()),
+                "progress": {"completed_commands": 5, "agent_messages": 1, "last_event_at": "2026-12-01T12:00:10Z"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    r_fin_active = run_cli(["runs", "--active", "--json"], env=env)
+    assert r_fin_active.returncode == 0, r_fin_active.stderr
+    fin_active_ids = [item["run_id"] for item in json.loads(r_fin_active.stdout)["runs"]]
+    assert fin_rid in fin_active_ids
+    fin_item = next(item for item in json.loads(r_fin_active.stdout)["runs"] if item["run_id"] == fin_rid)
+    assert fin_item["status"] == "running" and fin_item["is_active"] is True and fin_item["elapsed_seconds"] is not None
+
+
+
+
+
+
+def load_runner():
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("delegate_runner", SCRIPT_PATH)
+    assert spec and spec.loader
+    runner = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(runner)
+    return runner
+
+
+def test_cleanup_holds_exclusive_lock_through_removal_and_keeps_inode(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    import fcntl
+
+    runner = load_runner()
+    cache = tmp_path / "cache"
+    worktrees = cache / "worktrees"
+    worktree = worktrees / "orphan"
+    worktree.mkdir(parents=True)
+    with runner.hold_worktree_shared_lock(str(worktree), worktrees):
+        assert runner.main(["cleanup", "orphan", "--cache-dir", str(cache)]) == 1
+    lock = cache / "locks" / "orphan.lock"
+    inode = lock.stat().st_ino
+    remove = runner.remove_managed_worktree
+
+    def remove_while_contended(**kwargs):
+        with lock.open("r") as contender:
+            try:
+                fcntl.flock(contender, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                pass
+            else:
+                raise AssertionError("a runner could get a shared lock during deletion")
+        return remove(**kwargs)
+
+    monkeypatch.setattr(runner, "remove_managed_worktree", remove_while_contended)
+    assert runner.main(["cleanup", "orphan", "--cache-dir", str(cache)]) == 0
+    assert not worktree.exists()
+    assert lock.stat().st_ino == inode
+
+
+def test_cleanup_rechecks_new_shared_run_after_taking_exclusive_lock(tmp_path: Path, monkeypatch, capsys) -> None:
+    import contextlib
+
+    runner = load_runner()
+    cache = tmp_path / "cache"
+    worktree = cache / "worktrees" / "origin"
+    worktree.mkdir(parents=True)
+    pid = os.getpid()
+    start_id = runner.get_process_start_id(pid)
+    assert start_id is not None
+    acquire = runner.try_acquire_worktree_exclusive_lock
+
+    @contextlib.contextmanager
+    def register_new_holder(wt_raw, worktrees_root):
+        with acquire(wt_raw, worktrees_root) as acquired:
+            assert acquired
+            run_dir = cache / "runs" / "new-reply"
+            run_dir.mkdir(parents=True)
+            (run_dir / "meta.json").write_text(json.dumps({
+                "status": "running", "worktree_path": str(worktree), "pid": pid, "pid_start_id": start_id,
+            }))
+            yield acquired
+
+    monkeypatch.setattr(runner, "try_acquire_worktree_exclusive_lock", register_new_holder)
+    assert runner.main(["cleanup", "origin", "--cache-dir", str(cache)]) == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["skipped"][0]["active_runs"] == ["new-reply"]
+    assert worktree.is_dir()
+
+
+def test_reply_revalidates_reused_worktree_under_shared_lock(tmp_path: Path, monkeypatch, capsys) -> None:
+    import shutil
+
+    runner = load_runner()
+    home = tmp_path / "home"
+    fake = make_fake_codex(home / ".local" / "bin" / "codex")
+    cache = tmp_path / "cache"
+    repo = init_git_repo(tmp_path / "repo")
+    env = {
+        "HOME": str(home),
+        "PATH": f"{fake.parent}:{os.environ['PATH']}",
+        "CODEX_DELEGATE_CACHE_DIR": str(cache),
+    }
+    start = run_cli(["start", "--write", "--cwd", str(repo)], env=env, input_text="start")
+    assert start.returncode == 0, start.stderr
+    run_id = extract_run_id(start.stdout)
+    thread_id = json.loads((cache / "runs" / run_id / "meta.json").read_text())["thread_id"]
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    prepare = runner.prepare_workspace_and_sandbox
+
+    def prepare_then_clean(*args, **kwargs):
+        workspace = prepare(*args, **kwargs)
+        assert workspace["worktree_reused"]
+        shutil.rmtree(workspace["worktree_path"])
+        return workspace
+
+    monkeypatch.setattr(runner, "prepare_workspace_and_sandbox", prepare_then_clean)
+    prompt = tmp_path / "reply.txt"
+    prompt.write_text("reply")
+    assert runner.main(["reply", thread_id, "--cwd", str(repo), "--prompt-file", str(prompt)]) == 2
+    assert "reused worktree was removed" in capsys.readouterr().err.lower()
+    assert sorted(path.name for path in (cache / "runs").iterdir()) == [run_id]
+
+
+def test_cleanup_merges_terminal_status_written_during_removal(tmp_path: Path, monkeypatch) -> None:
+    runner = load_runner()
+    cache = tmp_path / "cache"
+    worktree = cache / "worktrees" / "shared"
+    worktree.mkdir(parents=True)
+    run_dir = cache / "runs" / "shared"
+    run_dir.mkdir(parents=True)
+    meta_path = run_dir / "meta.json"
+    running = {"status": "running", "worktree_path": str(worktree)}
+    meta_path.write_text(json.dumps(running))
+    remove = runner.remove_managed_worktree
+
+    def finish_before_removal(**kwargs):
+        runner.write_json_atomic(meta_path, {
+            **running, "status": "succeeded", "exit_code": 0, "thread_id": "completed-thread",
+        })
+        return remove(**kwargs)
+
+    monkeypatch.setattr(runner, "remove_managed_worktree", finish_before_removal)
+    assert runner.main(["cleanup", "shared", "--cache-dir", str(cache)]) == 0
+    meta = json.loads(meta_path.read_text())
+    assert meta["status"] == "succeeded"
+    assert meta["exit_code"] == 0
+    assert meta["thread_id"] == "completed-thread"
+    assert meta["worktree_cleaned"] is True
+
+
+def test_terminal_write_preserves_concurrent_forced_cleanup(tmp_path: Path, monkeypatch) -> None:
+    runner = load_runner()
+    home = tmp_path / "home"
+    fake = make_fake_codex(home / ".local" / "bin" / "codex")
+    cache = tmp_path / "cache"
+    repo = init_git_repo(tmp_path / "repo")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("PATH", f"{fake.parent}:{os.environ['PATH']}")
+    monkeypatch.setenv("CODEX_DELEGATE_CACHE_DIR", str(cache))
+
+    def clean_before_terminal_write(home, thread_id):
+        assert runner.main(["cleanup", "--all", "--force"]) == 0
+        return None
+
+    monkeypatch.setattr(runner, "read_rollout_context_usage", clean_before_terminal_write)
+    prompt = tmp_path / "prompt.txt"
+    prompt.write_text("start")
+    assert runner.main(["start", "--write", "--cwd", str(repo), "--prompt-file", str(prompt)]) == 0
+    meta = json.loads(next((cache / "runs").glob("*/meta.json")).read_text())
+    assert meta["status"] == "succeeded"
+    assert meta["worktree_cleaned"] is True
+    assert meta["worktree_cleaned_at"]
+    assert not Path(meta["worktree_path"]).exists()
+
+
+def run_with_orphaned_log_writer(tmp_path: Path, *, detached: bool) -> tuple[str, dict]:
+    import signal
+
+    home = tmp_path / "home"
+    cache = tmp_path / "cache"
+    pid_path = tmp_path / "child.pid"
+    fake = write_executable(
+        home / ".local" / "bin" / "codex",
+        f"#!{sys.executable}\n"
+        "import subprocess, sys\n"
+        "from pathlib import Path\n"
+        f"child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], "
+        f"start_new_session={detached!r})\n"
+        f"Path({str(pid_path)!r}).write_text(str(child.pid))\n"
+        'Path(sys.argv[sys.argv.index("-o") + 1]).write_text("Final response.")\n'
+        'print(\'{"type":"turn.completed"}\', flush=True)\n',
+    )
+    env = {"HOME": str(home), "PATH": str(fake.parent), "CODEX_DELEGATE_CACHE_DIR": str(cache)}
+    try:
+        result = run_cli(["start"], env=env, input_text="start")
+        assert result.returncode == 0, result.stderr
+        meta = json.loads(next((cache / "runs").glob("*/meta.json")).read_text())
+        if not detached:
+            assert not pid_is_alive(int(pid_path.read_text())), "the leader exited but its subprocess survived"
+        return result.stdout, meta
+    finally:
+        if pid_path.is_file():
+            try:
+                os.kill(int(pid_path.read_text()), signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+
+def test_normal_leader_exit_terminates_remaining_group_and_drains_logs(tmp_path: Path) -> None:
+    _, meta = run_with_orphaned_log_writer(tmp_path, detached=False)
+    assert meta["status"] == "succeeded"
+    assert meta["partial_output"] is False
+
+
+def test_log_drain_timeout_warns_and_marks_output_partial(tmp_path: Path) -> None:
+    stdout, meta = run_with_orphaned_log_writer(tmp_path, detached=True)
+    assert meta["partial_output"] is True
+    assert "PARTIAL / UNFINISHED OUTPUT" in stdout
+    assert any("stdout" in warning and "stderr" in warning for warning in meta["warnings"])
+
+
+def test_config_decodes_forbidden_toml_keys_before_launch(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    fake = make_fake_codex(home / ".local" / "bin" / "codex")
+    capture = tmp_path / "capture.json"
+    env = {
+        "HOME": str(home), "PATH": str(fake.parent), "CODEX_DELEGATE_CACHE_DIR": str(tmp_path / "cache"),
+        "FAKE_CODEX_CAPTURE": str(capture),
+    }
+    for override in (
+        r'features={"\u006demories"=true}',
+        r'features."\u006demories"=true',
+        r'"\U00000061pproval_policy"="never"',
+        r'profiles={nested = {"\u0073andbox_workspace_write"={}}}',
+        r'profiles=[{nested=[{"\u0077ritable_roots"=["/tmp"]}]}]',
+        r'''projects = { "a\"b\\c".'sandbox_mode' = "workspace-write" }''',
+        r'profiles={nested."\u0061pproval_policy"="never"}',
+    ):
+        result = run_cli(["start", "--fresh", "-c", override], env=env, input_text="check")
+        assert result.returncode == 2, (override, result.stdout, result.stderr)
+        assert "forbidden" in result.stderr or "memory isolation" in result.stderr
+        assert not capture.exists()
+
+
+def test_config_fails_closed_on_ambiguous_structure_and_accepts_safe_values() -> None:
+    import pytest
+
+    validate = load_runner().validate_config_override
+    for override in (
+        r'features={"\u006d"=true',
+        r'features={"\u00"=true}',
+        r'features={"\uD800"=true}',
+        r'features={"\U00110000"=true}',
+        r'features={"\q"=true}',
+        r'features=[{test=true}]]',
+        r'features={test="unterminated}',
+        'features={test="incomplete' + chr(92),
+        r'features={"test"suffix=true}',
+        r'features={test=true} trailing',
+        r'features={a=true b=false}',
+        r'features=[{a=true}, ,{b=false}]',
+        r'"""multiline_key"""=true',
+        r'features={test="""unterminated}',
+        r'features={test="""bad\qescape"""}',
+        "features=" + "[" * 100 + "true" + "]" * 100,
+    ):
+        with pytest.raises(ValueError, match="Invalid -c/--config"):
+            validate(override, memories_disabled=True)
+
+    with pytest.raises(ValueError, match="conflicts with --fresh"):
+        validate('features=[\n  # comment before table\n  {"\\u006demories"=true}\n]', memories_disabled=True)
+
+    for override in (
+        'shell_environment_policy.inherit=all',
+        'model_reasoning_effort="high"',
+        'features.fast_search=true',
+        r'''projects . "/tmp/a.b=\"quoted\"\\path" = { 'safe.key' = ["a", { label = "line\nnext", note = "approval_policy" }] }''',
+        r"""features.'\u006demories'=true""",
+        r'other={"\u0053afe"=1, "\U00000041"=-1}',
+        'features={test="""\nline 1\\\n  line 2 with "quote" """}',
+        "features={test='''literal\nmultiline 'quote' '''}",
+        'items=[\n  # leading comment\n  "alpha", # inline comment\n  "beta"\n]',
+        'features.memories=true',
+    ):
+        validate(override, memories_disabled=override != 'features.memories=true')
+
+
+def test_cache_directories_and_sensitive_files_are_private_under_umask_022(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    fake = make_fake_codex(home / ".local" / "bin" / "codex")
+    repo = init_git_repo(tmp_path / "repo")
+
+    # 1. Fresh cache root: created with 0700 alongside all plugin-managed subdirs & 0600 files
+    fresh_cache = tmp_path / "fresh-cache"
+    capture_fresh = tmp_path / "capture-fresh.json"
+    env_fresh = {
+        "HOME": str(home), "PATH": f"{fake.parent}:{os.environ['PATH']}",
+        "CODEX_DELEGATE_CACHE_DIR": str(fresh_cache), "FAKE_CODEX_CAPTURE": str(capture_fresh),
+    }
+    previous_umask = os.umask(0o022)
+    try:
+        result_fresh = run_cli(["start", "--write", "--cwd", str(repo)], env=env_fresh, input_text="private")
+    finally:
+        os.umask(previous_umask)
+    assert result_fresh.returncode == 0, result_fresh.stderr
+    assert json.loads(capture_fresh.read_text())["out_file_mode"] == 0o600
+    fresh_run_dir = fresh_cache / "runs" / extract_run_id(result_fresh.stdout)
+    for directory in (fresh_cache, fresh_cache / "runs", fresh_run_dir, fresh_cache / "locks", fresh_cache / "worktrees"):
+        assert stat.S_IMODE(directory.stat().st_mode) == 0o700, directory
+    for filename in ("prompt.txt", "events.jsonl", "stderr.log", "last_message.md", "meta.json", ".meta.lock"):
+        assert stat.S_IMODE((fresh_run_dir / filename).stat().st_mode) == 0o600, filename
+
+    # 2. Pre-existing user-specified shared cache root: preserve root permissions, tighten owned subdirs & files
+    shared_cache = tmp_path / "shared-cache"
+    shared_runs = shared_cache / "runs"
+    shared_runs.mkdir(parents=True)
+    shared_cache.chmod(0o755)
+    shared_runs.chmod(0o755)
+    capture_shared = tmp_path / "capture-shared.json"
+    env_shared = {
+        "HOME": str(home), "PATH": f"{fake.parent}:{os.environ['PATH']}",
+        "CODEX_DELEGATE_CACHE_DIR": str(shared_cache), "FAKE_CODEX_CAPTURE": str(capture_shared),
+    }
+    previous_umask = os.umask(0o022)
+    try:
+        result_shared = run_cli(["start", "--write", "--cwd", str(repo)], env=env_shared, input_text="private")
+    finally:
+        os.umask(previous_umask)
+    assert result_shared.returncode == 0, result_shared.stderr
+    assert stat.S_IMODE(shared_cache.stat().st_mode) == 0o755
+    shared_run_dir = shared_runs / extract_run_id(result_shared.stdout)
+    for directory in (shared_runs, shared_run_dir, shared_cache / "locks", shared_cache / "worktrees"):
+        assert stat.S_IMODE(directory.stat().st_mode) == 0o700, directory
+    for filename in ("prompt.txt", "events.jsonl", "stderr.log", "last_message.md", "meta.json", ".meta.lock"):
+        assert stat.S_IMODE((shared_run_dir / filename).stat().st_mode) == 0o600, filename
+
+
+def test_atomic_meta_replacement_never_creates_public_temporary_file(tmp_path: Path, monkeypatch) -> None:
+    runner = load_runner()
+    path = tmp_path / "meta.json"
+    path.write_text('{"status":"running"}')
+    path.chmod(0o644)
+    replace = os.replace
+
+    def replace_private_file(source, target):
+        assert stat.S_IMODE(source.stat().st_mode) == 0o600
+        replace(source, target)
+
+    monkeypatch.setattr(runner.os, "replace", replace_private_file)
+    previous_umask = os.umask(0o022)
+    try:
+        runner.update_run_meta_atomic(tmp_path, path, lambda latest: {"worktree_cleaned": True})
+    finally:
+        os.umask(previous_umask)
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert json.loads(path.read_text()) == {"status": "running", "worktree_cleaned": True}
+
+
+def test_event_accumulator_matches_compatibility_parser_and_counts_progress() -> None:
+    runner = load_runner()
+    lines = [
+        "non-JSON diagnostic",
+        '{"type":"thread.started","session_id":"thread-1"}',
+        '{"type":"item.completed","item":{"type":"command_execution","aggregated_output":"log"}}',
+        '{"type":"item.completed","item":{"type":"agent_message","content":[{"text":"first"},"second"]}}',
+        '{"type":"item.completed","item":{"type":"error","message":" retry "}}',
+        '{"type":"item.completed","item":{"type":"assistant_message","text":"final"}}',
+        '{"type":"turn.completed","usage":{"input_tokens":10,"cached_input_tokens":7,"output_tokens":true}}',
+        '{"type":"turn.completed","usage":{"input_tokens":5,"output_tokens":2}}',
+        '{"type":"turn.failed","error":{"message":"failure"}}',
+    ]
+    raw = "\n".join(lines) + "\n"
+    expected = {
+        "thread_id": "thread-1",
+        "agent_messages": ["first\nsecond", "final"],
+        "token_usage": {"input_tokens": 15, "cached_input_tokens": 7, "output_tokens": 2},
+        "net_new_input_tokens": 8,
+        "turn_completed": True,
+        "errors": ["failure"],
+        "warnings": ["retry"],
+        "plain_text": "non-JSON diagnostic",
+    }
+    accumulator = runner.EventStreamAccumulator()
+    for line in lines:
+        accumulator.feed_line(line + "\n")
+    assert accumulator.result() == runner.parse_events_jsonl(raw) == expected
+    assert accumulator.progress["completed_commands"] == 1
+    assert accumulator.progress["agent_messages"] == 2
+    assert accumulator.progress["last_message_preview"] == "final"
+
+
+def test_large_streams_keep_full_logs_on_disk_with_bounded_runner_memory(tmp_path: Path, monkeypatch) -> None:
+    import tracemalloc
+
+    runner = load_runner()
+    home = tmp_path / "home"
+    cache = tmp_path / "cache"
+    count = 3072
+    command = json.dumps({
+        "type": "item.completed",
+        "item": {"type": "command_execution", "aggregated_output": "x" * 4096},
+    })
+    summary = '{"type":"turn.completed","usage":{"input_tokens":13,"cached_input_tokens":5}}'
+    final = '{"type":"item.completed","item":{"type":"agent_message","text":"final result"}}'
+    ansi_prefix = "s" * 8191
+    fake = write_executable(
+        home / ".local" / "bin" / "codex",
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        f"for _ in range({count}): print({command!r})\n"
+        f"print({summary!r})\n"
+        f"print({final!r})\n"
+        f"sys.stderr.write({ansi_prefix!r} + '\\x1b[31m' + 's' + '\\x1b[0m')\n"
+        f"for _ in range({count}): sys.stderr.write('s' * 4096)\n"
+        "sys.stderr.write('ENDING\\n')\n",
+    )
+    monkeypatch.delenv("CODEX_BIN", raising=False)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("PATH", str(fake.parent))
+    monkeypatch.setenv("CODEX_DELEGATE_CACHE_DIR", str(cache))
+    prompt = tmp_path / "prompt.txt"
+    prompt.write_text("start")
+
+    tracemalloc.start()
+    try:
+        assert runner.main(["start", "--prompt-file", str(prompt)]) == 0
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < 4 * 1024 * 1024, f"runner allocated {peak:,} bytes for large streams"
+
+    run_dir = next((cache / "runs").iterdir())
+    events = (run_dir / "events.jsonl").read_text()
+    assert events == (command + "\n") * count + summary + "\n" + final + "\n"
+    assert (run_dir / "stderr.log").read_text() == "s" * (8192 + count * 4096) + "ENDING\n"
+    meta = json.loads((run_dir / "meta.json").read_text())
+    parsed = runner.parse_events_jsonl(events)
+    assert meta["token_usage"] == parsed["token_usage"] == {"input_tokens": 13, "cached_input_tokens": 5}
+    assert meta["net_new_input_tokens"] == parsed["net_new_input_tokens"] == 8
+    assert meta["progress"]["completed_commands"] == count
+    assert meta["output_source"] == "events_fallback"
+    assert meta["partial_output"] is False
+    assert (run_dir / "last_message.md").read_text() == "final result"
+    assert any("stderr" in warning and "64 KiB" in warning for warning in meta["warnings"])
+
+
+def test_fake_codex_rejects_bad_command_structure_and_option_combinations(tmp_path: Path) -> None:
+    fake = make_fake_codex(tmp_path / "codex")
+    capture = tmp_path / "capture.json"
+    output = tmp_path / "last.md"
+    env = {"FAKE_CODEX_CAPTURE": str(capture)}
+    common = ["--json", "-o", str(output)]
+    for argv in (
+        ["resume", *common, "--last", "-"],
+        ["--json", "exec", "-"],
+        ["exec", *common, "unknown-subcommand", "-"],
+        ["exec", *common, "--unknown-flag", "-"],
+        ["exec", "resume", *common, "-C", str(tmp_path), "--last", "-"],
+        ["exec", "resume", *common, "--last", "thread", "-"],
+        ["exec", "resume", *common, "review", "--uncommitted"],
+        ["exec", "fork", *common, "--last", "-"],
+        ["exec", "review", *common, "-i", "image.png", "--uncommitted"],
+        ["exec", "review", *common, "--base", "main", "--title", "title"],
+        ["exec", "review", *common, "--uncommitted", "--commit", "deadbeef"],
+        ["exec", "review", *common, "--uncommitted", "-"],
+        ["exec", *common, "-m", "--skip-git-repo-check", "-"],
+        ["exec", *common, "-c"],
+        ["exec", *common, "-o", str(output), "-"],
+    ):
+        result = subprocess.run([str(fake), *argv], env=env, input="prompt", text=True, capture_output=True, timeout=3)
+        assert result.returncode != 0, argv
+        assert "invalid fake Codex invocation" in result.stderr, (argv, result.stderr)
+        assert not capture.exists()
+        assert not output.exists()
+
+
+def test_review_rejects_title_without_commit_before_launch(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    fake = make_fake_codex(home / ".local" / "bin" / "codex")
+    capture = tmp_path / "capture.json"
+    env = {
+        "HOME": str(home), "PATH": str(fake.parent), "CODEX_DELEGATE_CACHE_DIR": str(tmp_path / "cache"),
+        "FAKE_CODEX_CAPTURE": str(capture),
+    }
+    result = run_cli(["review", "--base", "main", "--title", "title"], env=env)
+    assert result.returncode == 2, result.stderr
+    assert "--title requires --commit" in result.stderr
+    assert not capture.exists()
+
+
+def test_proc_stat_non_utf8_name_does_not_crash_pgid_or_pid_checks(tmp_path: Path, monkeypatch) -> None:
+    runner = load_runner()
+    fake_proc = tmp_path / "proc"
+    bad_pid_dir = fake_proc / "12345"
+    bad_pid_dir.mkdir(parents=True)
+    # Non-UTF-8 comm name inside /proc/<pid>/stat
+    (bad_pid_dir / "stat").write_bytes(
+        b"12345 (bad\xffcomm) S 1 77777 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 987654\n"
+    )
+
+    real_path = runner.Path
+
+    def patched_path(arg):
+        if arg == "/proc":
+            return fake_proc
+        if isinstance(arg, str) and arg.startswith("/proc/"):
+            return fake_proc / arg[len("/proc/"):]
+        return real_path(arg)
+
+    monkeypatch.setattr(runner, "Path", patched_path)
+    monkeypatch.setattr(runner.os, "kill", lambda pid, sig: None)
+    assert runner.is_pgid_alive(77777) is True
+    assert runner.is_pgid_alive(88888) is False
+    assert runner.is_pid_alive(12345) is True
+    assert runner.get_process_start_id(12345) == "proc_starttime:987654"
+
+
+def test_new_worktree_holds_shared_lock_before_git_worktree_add(tmp_path: Path, monkeypatch) -> None:
+    import argparse
+
+    runner = load_runner()
+    home = tmp_path / "home"
+    fake = make_fake_codex(home / ".local" / "bin" / "codex")
+    repo = init_git_repo(tmp_path / "repo")
+    real_cache = tmp_path / "real-cache"
+    real_cache.mkdir()
+    cache = tmp_path / "cache-link"
+    cache.symlink_to(real_cache)
+
+    cleanup_ran = {"called": False, "payload": None}
+    real_run_git = runner.run_git
+
+    def run_git_and_race_cleanup(git_args, *a, **kw):
+        res = real_run_git(git_args, *a, **kw)
+        if git_args[:2] == ["worktree", "add"] and res.returncode == 0 and not cleanup_ran["called"]:
+            cleanup_ran["called"] = True
+            # Race `cleanup --all` via the PHYSICAL cache path while start used the SYMLINK cache path!
+            env = {
+                "HOME": str(home),
+                "PATH": f"{fake.parent}:{os.environ['PATH']}",
+                "CODEX_DELEGATE_CACHE_DIR": str(real_cache),
+            }
+            c_res = run_cli(["cleanup", "--all"], env=env)
+            cleanup_ran["payload"] = json.loads(c_res.stdout)
+        return res
+
+    monkeypatch.setattr(runner, "run_git", run_git_and_race_cleanup)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("CODEX_DELEGATE_CACHE_DIR", str(cache))
+    monkeypatch.setenv("PATH", f"{fake.parent}:{os.environ['PATH']}")
+
+    ns = argparse.Namespace(
+        subcommand="start",
+        cache_dir=str(cache),
+        max_inline_bytes=8192,
+        prompt_file=None,
+        stdin_marker="-",
+        cwd=str(repo),
+        add_dirs=[],
+        model=None,
+        reasoning_effort=None,
+        images=[],
+        skip_git_repo_check=False,
+        config_overrides=[],
+        timeout=None,
+        write=True,
+        in_place=False,
+        new_worktree=False,
+        fresh=True,
+        with_memories=False,
+    )
+    monkeypatch.setattr(runner, "read_prompt_input", lambda _args, _home: "create worktree safely")
+    rc = runner.execute_codex_run(ns)
+    assert rc == 0
+    assert cleanup_ran["called"] is True
+    assert cleanup_ran["payload"]["cleaned_worktrees"] == []
+    assert any(item["reason"] == "active_run" for item in cleanup_ran["payload"]["skipped"])
+
+
+def test_parse_events_jsonl_matches_streaming_with_unicode_line_separators() -> None:
+    runner = load_runner()
+    line = '{"type":"item.completed","item":{"type":"agent_message","text":"lineA\u2028lineB\u2029lineC"}}\n'
+    acc = runner.EventStreamAccumulator()
+    acc.feed_line(line)
+    offline = runner.parse_events_jsonl(line)
+    assert offline == acc.result()
+    assert offline["agent_messages"] == ["lineA\u2028lineB\u2029lineC"]
+
+
+def test_cleanup_refuses_symlinked_worktrees_subdir_pointing_outside_cache(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    outside = tmp_path / "outside-precious"
+    victim = outside / "keep-me"
+    victim.mkdir(parents=True)
+    (victim / "data.txt").write_text("precious", encoding="utf-8")
+
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    outside.chmod(0o755)
+    (cache / "worktrees").symlink_to(outside)
+
+    runner = load_runner()
+    assert runner.is_managed_worktree_path(str(cache / "worktrees" / "keep-me"), cache / "worktrees") is False
+
+    fake = make_fake_codex(home / ".local" / "bin" / "codex")
+    repo = init_git_repo(tmp_path / "repo")
+    env = {"HOME": str(home), "PATH": f"{fake.parent}:{os.environ['PATH']}", "CODEX_DELEGATE_CACHE_DIR": str(cache)}
+    res = run_cli(["cleanup", "--all"], env=env)
+    assert res.returncode == 0, res.stderr
+    assert json.loads(res.stdout)["cleaned_worktrees"] == []
+    assert (victim / "data.txt").read_text(encoding="utf-8") == "precious"
+
+    # `start --write` must also refuse the symlinked worktrees directory without chmodding or writing outside cache
+    res_start = run_cli(["start", "--write", "--cwd", str(repo)], env=env, input_text="refuse symlinked worktrees")
+    assert res_start.returncode == 2
+    assert "symlinked" in res_start.stderr.lower()
+    assert stat.S_IMODE(outside.stat().st_mode) == 0o755
+    assert list(outside.iterdir()) == [victim]
+
+
+@pytest.mark.parametrize("subcommand", ["start", "reply", "fork", "review", "adversarial-review"])
+def test_invalid_sandbox_ceiling_fails_before_prompt_or_workspace(subcommand, monkeypatch, capsys):
+    runner = load_runner()
+    monkeypatch.setenv("CODEX_DELEGATE_MAX_SANDBOX", "danger-full-access")
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("invalid sandbox ceiling reached prompt or workspace handling")
+
+    for name in ("read_prompt_input", "read_optional_prompt_input", "prepare_workspace_and_sandbox"):
+        monkeypatch.setattr(runner, name, unexpected)
+    assert runner.main([subcommand]) == 2
+    assert "CODEX_DELEGATE_MAX_SANDBOX" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("raw", ["", "  ", "danger-full-access", "READ-ONLY", "invalid"])
+def test_sandbox_ceiling_status_and_maintenance_still_work(raw, fake_runner_env):
+    env = {**fake_runner_env, "CODEX_DELEGATE_MAX_SANDBOX": raw}
+    status = run_cli(["status"], env=env)
+    assert status.returncode == 0
+    assert json.loads(status.stdout)["max_sandbox_ceiling"]["valid"] is False
+    assert run_cli(["runs", "--json"], env=env).returncode == 0
+    for subcommand in ["cancel", "cleanup"]:
+        result = run_cli([subcommand, "--all"], env=env)
+        assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("request_flags", [["--write"], ["--in-place"], ["--add-dir", "."]])
+def test_read_only_ceiling_rejects_explicit_write_requests(request_flags, fake_runner_env, tmp_path):
+    env = {**fake_runner_env, "CODEX_DELEGATE_MAX_SANDBOX": " read-only "}
+    result = run_cli(["start", *request_flags], env=env)
+    assert result.returncode == 2
+    assert request_flags[0] in result.stderr and "CODEX_DELEGATE_MAX_SANDBOX" in result.stderr
+    assert not (tmp_path / "cache").exists()
+
+
+def test_sandbox_ceiling_parser_and_command_defense(tmp_path):
+    runner = load_runner()
+    assert runner.parse_max_sandbox_ceiling({}) is None
+    assert runner.parse_max_sandbox_ceiling({"CODEX_DELEGATE_MAX_SANDBOX": " workspace-write "}) == "workspace-write"
+    args = runner.build_parser().parse_args(["start"])
+    with pytest.raises(ValueError, match="CODEX_DELEGATE_MAX_SANDBOX"):
+        runner.build_exec_command(
+            "codex", args, home=tmp_path, pass_cd=False, effective_cwd=str(tmp_path),
+            last_msg_path=tmp_path / "out", target_thread=None, sandbox_mode="workspace-write",
+            max_sandbox_ceiling="read-only",
+        )
+
+
+@pytest.mark.parametrize("override", [
+    'windows.sandbox="elevated"',
+    'windows={sandbox="elevated"}',
+    r'"WiNdOwS" = {"sand\u0062ox".extra=true}',
+    'windows.sandbox.extra=true',
+])
+def test_windows_sandbox_override_is_rejected_before_workspace(override, fake_runner_env, tmp_path):
+    prompt = tmp_path / "prompt"
+    prompt.write_text("check")
+    result = run_cli(["start", "--write", "-c", override, "--prompt-file", str(prompt)], env=fake_runner_env)
+    assert result.returncode == 2
+    assert "windows.sandbox" in result.stderr
+    assert not (tmp_path / "cache").exists()
+
+
+def test_config_scanner_decodes_full_paths_and_allows_mcp_server_sandbox():
+    runner = load_runner()
+    scan = runner.ConfigOverrideScanner(r'"w\u0069ndows"={sandbox={extra=true}}').scan()
+    assert ("windows", "sandbox", "extra") in scan
+    for item in ['mcp_servers.sandbox.command="echo"', 'mcp_servers."sandbox".args=["a"]',
+                 '"windows.sandbox"="literal key"', 'custom.windows.sandbox=true']:
+        runner.validate_config_override(item)
+
+
+@pytest.mark.parametrize("subcommand, effort", [
+    ("start", "none"), ("reply", "minimal"), ("fork", "max"),
+    ("review", "ultra"), ("adversarial-review", "xhigh"),
+])
+def test_execution_forwards_requested_service_tier_and_effort(subcommand, effort, fake_runner_env, tmp_path):
+    repo = init_git_repo(tmp_path / "repo")
+    args = [subcommand, "--cwd", str(repo), "--service-tier", " Fast_1 ", "--reasoning-effort", effort,
+            "-c", 'custom.service_tier="separate"']
+    if subcommand in ("reply", "fork"):
+        args.extend(["--thread-id", "parent"])
+    if subcommand in ("start", "reply", "fork"):
+        args.extend(["--prompt-file", "-"])
+    result = run_cli(args, env=fake_runner_env, input_text="check")
+    assert result.returncode == 0, result.stderr + result.stdout
+    sent = json.loads((tmp_path / "argv.json").read_text())["argv"]
+    assert f'model_reasoning_effort="{effort}"' in sent
+    assert 'service_tier="Fast_1"' in sent
+    assert 'custom.service_tier="separate"' in sent
+    meta = json.loads(next((tmp_path / "cache" / "runs").glob("*/meta.json")).read_text())
+    assert meta["service_tier"] == "Fast_1" and meta["reasoning_effort"] == effort
+    summary = run_cli(["runs", "--last", "--json"], env=fake_runner_env)
+    assert json.loads(summary.stdout)["run"]["service_tier"] == "Fast_1"
+
+
+@pytest.mark.parametrize("extra", [
+    ["--service-tier="], ["--service-tier", " "], ["--service-tier", "abc\n"],
+    ["--service-tier", "fast tier"], ["--service-tier", "x" * 33],
+    ["--service-tier", "fast", "-c", 'service_tier="flex"'],
+    ["--service-tier", "fast", "-c", r'"SERVICE\u005ftier"="flex"'],
+])
+def test_invalid_or_conflicting_service_tier_rejected_before_worktree(extra, fake_runner_env, tmp_path):
+    result = run_cli(["start", "--write", "--prompt-file", "-", *extra], env=fake_runner_env, input_text="check")
+    assert result.returncode == 2
+    expected = "conflicts with a top-level service_tier" if "-c" in extra else "must contain 1"
+    assert "--service-tier" in result.stderr and expected in result.stderr
+    assert not (tmp_path / "cache").exists()
+
+
+def test_status_projects_local_model_catalog_and_config_defaults(fake_runner_env, tmp_path):
+    config_home = tmp_path / "custom-config"
+    config_home.mkdir()
+    (config_home / "config.toml").write_text('model="LocalModel"\nservice_tier="flex"\n[other]\nservice_tier="x"')
+    expected_model = {
+        "slug": "LocalModel", "display_name": "Local model", "visibility": "list",
+        "default_reasoning_level": "medium",
+        "supported_reasoning_levels": [{"effort": "medium", "description": "Balanced"}],
+        "service_tiers": [{"id": "fast", "name": "Fast"}], "additional_speed_tiers": ["fast"],
+        "context_window": 12345,
+    }
+    (config_home / "models_cache.json").write_text(json.dumps({
+        "fetched_at": "2026-10-01T00:00:00Z", "client_version": "0.172.0",
+        "models": [
+            {**expected_model, "instructions": "excluded"},
+            {"model": "localmodel"}, {"id": "Third"},
+            {"slug": "hide-one", "visibility": "hide"}, {"slug": "hide-two", "visibility": "hidden"},
+            {"slug": "hide-three", "hidden": True},
+        ],
+    }))
+    result = run_cli(["status"], env={**fake_runner_env, "CODEX_HOME": str(config_home)})
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(result.stdout)
+    assert payload["config"]["service_tier"] == payload["config"]["top_level"]["service_tier"] == "flex"
+    assert payload["model_catalog"] == {
+        "source": "models_cache", "fetched_at": "2026-10-01T00:00:00Z", "client_version": "0.172.0",
+        "models": [expected_model, {"slug": "localmodel"}, {"slug": "Third"}],
+    }
+
+
+@pytest.mark.parametrize("kind", [
+    "missing", "denied", "symlink", "fifo", "directory", "too-large", "bad-json",
+    "bad-shape", "bad-metadata", "bad-model-field", "surrogate", "non-json-number", "deep-field",
+])
+def test_unusable_model_cache_only_degrades_catalog(kind, fake_runner_env, tmp_path, monkeypatch, capsys):
+    runner = load_runner()
+    for key, value in fake_runner_env.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    monkeypatch.setattr(runner, "_probe_proxy_tcp_reachability", lambda url: None)
+    codex_home = Path(fake_runner_env["HOME"]) / ".codex"
+    codex_home.mkdir(parents=True)
+    cache = codex_home / "models_cache.json"
+    if kind == "symlink":
+        source = codex_home / "other.json"
+        source.write_text('{"models":[{"slug":"unexpected"}]}')
+        cache.symlink_to(source)
+    elif kind == "fifo":
+        os.mkfifo(cache)
+    elif kind == "directory":
+        cache.mkdir()
+    elif kind == "too-large":
+        cache.write_bytes(b'{"models":[]}' + b' ' * (4 * 1024 * 1024))
+    elif kind == "bad-json":
+        cache.write_bytes(b"\xff")
+    elif kind == "bad-shape":
+        cache.write_text('{"models":[{"display_name":"no identifier"}]}')
+    elif kind == "bad-metadata":
+        cache.write_text('{"models":[],"fetched_at":{"unexpected":"object"}}')
+    elif kind == "bad-model-field":
+        cache.write_text('{"models":[{"slug":"Example","context_window":false}]}')
+    elif kind == "surrogate":
+        cache.write_text(r'{"models":[{"slug":"\ud800"}]}')
+    elif kind == "non-json-number":
+        cache.write_text('{"models":[],"unused_field":NaN}')
+    elif kind == "deep-field":
+        cache.write_text('{"models":[{"slug":"Example","service_tiers":' + '[' * 600 + ']' * 600 + ' }]}')
+    elif kind == "denied":
+        actual_open = os.open
+
+        def deny_model_read(path, flags, *args, **kwargs):
+            if path == cache:
+                raise PermissionError(path)
+            return actual_open(path, flags, *args, **kwargs)
+
+        monkeypatch.setattr(runner.os, "open", deny_model_read)
+
+    assert runner.main(["status"]) == 0
+    first = json.loads(capsys.readouterr().out)
+    assert first["ok"] is True and first["version"].endswith("-fake")
+    assert first["model_catalog"]["source"] == "unavailable"
+    assert first["model_catalog"]["degraded_reason"]
+    (codex_home / "config.toml").write_text('model="Fallback"')
+    assert runner.main(["status"]) == 0
+    second = json.loads(capsys.readouterr().out)
+    assert second["model_catalog"]["source"] == "config_toml"
+    assert second["model_catalog"]["models"] == [{"slug": "Fallback"}]
+
+
+def test_model_catalog_accepts_exactly_four_mib_without_a_network_probe(tmp_path, monkeypatch):
+    runner = load_runner()
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    codex_home = tmp_path / ".codex"
+    codex_home.mkdir()
+    blob = b'{"models":[{"slug":"AtLimit"}]}'
+    (codex_home / "models_cache.json").write_bytes(blob.ljust(4 * 1024 * 1024))
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("offline catalog invoked a network or process helper")
+
+    monkeypatch.setattr(runner.socket, "create_connection", unexpected)
+    monkeypatch.setattr(runner.subprocess, "run", unexpected)
+    assert runner.read_codex_models_catalog(tmp_path)["models"] == [{"slug": "AtLimit"}]
+
+
+def test_child_environment_drops_inherited_thread_ids_and_preserves_other_settings(monkeypatch, tmp_path):
+    runner = load_runner()
+    local_bin = tmp_path / ".local" / "bin"
+    local_bin.mkdir(parents=True)
+    variables = {
+        "CODEX_THREAD_ID": "foreground-thread", "CODEX_SESSION_ID": "foreground-session",
+        "NO_COLOR": "0", "CODEX_HOME": "custom-config", "HTTP_PROXY": "http://proxy:80",
+        "OPENAI_API_KEY": "test-only", "PATH": os.pathsep.join(["/system/bin", str(local_bin)]),
+    }
+    for key, value in variables.items():
+        monkeypatch.setenv(key, value)
+    env = runner.build_codex_env(tmp_path, [{"bin_dir": "/nvm/bin"}])
+    assert "CODEX_THREAD_ID" not in env and "CODEX_SESSION_ID" not in env
+    assert env["NO_COLOR"] == "1"
+    assert env["PATH"].split(os.pathsep) == [str(local_bin), "/nvm/bin", "/system/bin"]
+    for key in ("CODEX_HOME", "HTTP_PROXY", "OPENAI_API_KEY"):
+        assert env[key] == variables[key]
+    assert all(os.environ[key] == value for key, value in variables.items())
+
+
+def test_macos_app_launcher_is_last_resort_and_prefers_system_app(monkeypatch, tmp_path):
+    runner = load_runner()
+    monkeypatch.delenv("CODEX_BIN", raising=False)
+    monkeypatch.setenv("PATH", str(tmp_path / "empty-path"))
+    relative_app = Path("Applications/Codex.app/Contents/Resources/codex")
+    system_app = Path("/") / relative_app
+    personal_app = make_fake_codex(tmp_path / relative_app)
+    real_is_file = Path.is_file
+    real_access = os.access
+    monkeypatch.setattr(Path, "is_file", lambda path: (path == system_app and installed) or
+                        (path != system_app and real_is_file(path)))
+    monkeypatch.setattr(os, "access", lambda path, mode: path == system_app or real_access(path, mode))
+    installed = False
+    monkeypatch.setattr(runner.sys, "platform", "linux")
+    assert runner.resolve_codex_launcher(tmp_path, []) == (None, "missing")
+    monkeypatch.setattr(runner.sys, "platform", "darwin")
+    assert runner.resolve_codex_launcher(tmp_path, []) == (str(personal_app), "macos_app")
+    installed = True
+    assert runner.resolve_codex_launcher(tmp_path, []) == (str(system_app), "macos_app")
+    path_codex = make_fake_codex(tmp_path / "empty-path" / "codex")
+    assert runner.resolve_codex_launcher(tmp_path, []) == (str(path_codex), "system_path")
+
+
+def test_underlying_codex_only_looks_on_path_for_a_local_wrapper(monkeypatch, tmp_path, fake_runner_env):
+    runner = load_runner()
+    path = tmp_path / "bin" / "codex"
+    native = tmp_path / "native"
+    native.write_bytes(b"\x7fELF\x00")
+    native.chmod(0o755)
+    env = {"PATH": str(path.parent)}
+    assert runner.resolve_underlying_codex(str(native), env) == str(native)
+    for source in ("CODEX_BIN", "nvm", "macos_app", "system_path", "local_launcher"):
+        assert runner.resolve_underlying_codex(str(native), env, source) == str(native)
+    wrapper = make_fake_codex(tmp_path / "wrapper")
+    assert runner.resolve_underlying_codex(str(wrapper), env) == str(path)
+    assert runner.resolve_underlying_codex(str(wrapper), env, "local_launcher") == str(path)
+    assert runner.resolve_underlying_codex(str(wrapper), env, "CODEX_BIN") == str(wrapper)
+    result = run_cli(["status"], env={**fake_runner_env, "CODEX_BIN": str(wrapper)})
+    assert json.loads(result.stdout)["resolved_binary"] == str(wrapper)
+
+
+@pytest.mark.parametrize("invalid", ["0", "-1", "inf", "-inf", "nan"])
+def test_idle_timeout_must_be_finite_and_positive_before_workspace(invalid, fake_runner_env, tmp_path):
+    result = run_cli(["start", "--write", "--prompt-file", "-", f"--idle-timeout={invalid}"],
+                     env=fake_runner_env, input_text="check")
+    assert result.returncode == 2
+    assert "--idle-timeout must be a positive" in result.stderr
+    assert not (tmp_path / "cache").exists()
+
+
+def test_idle_timeout_terminates_silent_process_and_appears_in_runs(fake_runner_env, tmp_path):
+    env = {**fake_runner_env, "FAKE_CODEX_SLEEP_SECONDS": "5"}
+    result = run_cli(["start", "--idle-timeout", "0.4"], env=env, input_text="check")
+    assert result.returncode == 124, result.stderr
+    assert "idle" in result.stdout.lower()
+    meta = json.loads(next((tmp_path / "cache" / "runs").glob("*/meta.json")).read_text())
+    assert (meta["status"], meta["timed_out"], meta["exit_code"], meta["timeout_reason"]) == (
+        "timed_out", True, 124, "idle",
+    )
+    assert meta["idle_timeout_seconds"] == 0.4
+    summary = run_cli(["runs", "--last", "--json"], env=env)
+    assert json.loads(summary.stdout)["run"]["timeout_reason"] == "idle"
+
+
+@pytest.mark.parametrize("fd", [1, 2], ids=["stdout", "stderr"])
+def test_idle_watchdog_uses_bytes_before_newline_and_preserves_split_utf8(fd, fake_runner_env, tmp_path):
+    make_fake_codex(Path(fake_runner_env["CODEX_BIN"]), before_response=f"""
+for chunk in [b'{{"type":"item.completed","item":{{"type":"agent_message","text":"', b'\\xe4', b'\\xb8', b'\\xad', b'"}}}}\\r\\n']:
+    os.write({fd}, chunk)
+    time.sleep(0.23)
+""")
+    result = run_cli(["start", "--idle-timeout", "0.75"], env=fake_runner_env, input_text="check")
+    assert result.returncode == 0, result.stderr + result.stdout
+    run_dir = next((tmp_path / "cache" / "runs").iterdir())
+    line = '{"type":"item.completed","item":{"type":"agent_message","text":"中"}}'
+    if fd == 1:
+        assert (run_dir / "events.jsonl").read_bytes().startswith((line + "\r\n").encode())
+    else:
+        assert (run_dir / "stderr.log").read_text().startswith(line + "\n")
+
+
+def test_rollout_context_uses_only_exact_safe_thread_filenames(tmp_path, monkeypatch):
+    runner = load_runner()
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    sessions = tmp_path / ".codex" / "sessions"
+    sessions.mkdir(parents=True)
+    for name, model in [
+        ("rollout-2026-12-02-thread-a.jsonl", "exact"),
+        ("thread-a.jsonl", "bare-wrong"),
+        ("mismatchthread-a.jsonl", "wrong"),
+    ]:
+        path = sessions / name
+        path.write_text(json.dumps({"type": "turn_context", "payload": {"model": model}}))
+    # Even if bare filename has a newer mtime, it must not preempt -<thread_id>.jsonl.
+    os.utime(sessions / "thread-a.jsonl", (time.time() + 10, time.time() + 10))
+    (sessions / "rollout-link-thread-a.jsonl").symlink_to(sessions / "mismatchthread-a.jsonl")
+    assert runner.read_rollout_context_usage(tmp_path, "thread-a")["model"] == "exact"
+    (sessions / "rollout-2026-12-02-thread-a.jsonl").unlink()
+    assert runner.read_rollout_context_usage(tmp_path, "thread-a") is None
+    for unsafe_id in ("*", "thread-?", "thread-[a]", "../thread-a", r"elsewhere\thread-a"):
+        assert runner.read_rollout_context_usage(tmp_path, unsafe_id) is None
+
+
+@pytest.mark.parametrize("kind", ["reply-growth", "new-growth", "fork-growth", "last-growth", "no-watchdog",
+                                   "reply-mtime", "reply-replacement", "reply-truncate", "fork-parent", "reply-substring"])
+def test_idle_watchdog_tracks_only_growth_of_the_bound_rollout(kind, fake_runner_env):
+    sessions = Path(fake_runner_env["HOME"]) / ".codex" / "sessions"
+    sessions.mkdir(parents=True)
+    initial_tid = "notparent" if kind == "reply-substring" else "parent"
+    old = sessions / f"rollout-{initial_tid}.jsonl"
+    old.write_bytes(b"x" * 128)
+    new = sessions / "rollout-child.jsonl"
+    new.write_bytes(b"existing history")
+    activity_file = new if kind in ("new-growth", "fork-growth", "last-growth") else old
+    action = {
+        "reply-mtime": "os.utime(rollout, None)",
+        "reply-replacement": "temp = rollout.with_suffix('.tmp'); temp.write_bytes(b'z' * (200 + index)); temp.replace(rollout)",
+        "reply-truncate": "os.truncate(rollout, 120 - index)",
+    }.get(kind, "with rollout.open('ab') as stream: stream.write(b'z')")
+    announced_thread = "parent" if kind == "fork-parent" else "child" if activity_file == new else None
+    make_fake_codex(Path(fake_runner_env["CODEX_BIN"]), before_response=f"""
+rollout = Path({str(activity_file)!r})
+if {announced_thread!r}:
+    print(json.dumps({{"type": "thread.started", "thread_id": {announced_thread!r}}}), flush=True)
+for index in range(9):
+    time.sleep(0.23)
+    {action}
+""")
+    if kind.startswith("reply"):
+        args = ["reply", "--thread-id", "parent"]
+    elif kind.startswith("fork"):
+        args = ["fork", "--thread-id", "parent"]
+    elif kind.startswith("last"):
+        args = ["reply", "--last"]
+    else:
+        args = ["start"]
+    if kind != "no-watchdog":
+        args.extend(["--idle-timeout", "1.1"])
+    result = run_cli(args, env={**fake_runner_env, "FAKE_CODEX_THREAD_ID": "child"}, input_text="check")
+    expected = 0 if kind.endswith("growth") or kind == "no-watchdog" else 124
+    assert result.returncode == expected, result.stderr + result.stdout
+
+
+@pytest.mark.parametrize("cancel", ["none", "marker", "signal"])
+def test_coincident_timeout_and_cancellation_have_consistent_terminal_state(
+    cancel, fake_runner_env, tmp_path, monkeypatch,
+):
+    import signal
+
+    runner = load_runner()
+    for key, value in fake_runner_env.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setenv("FAKE_CODEX_SLEEP_SECONDS", "5")
+    original_terminate = runner.terminate_process_group
+
+    def terminate(proc):
+        if cancel == "marker":
+            meta = next((tmp_path / "cache" / "runs").glob("*/meta.json"))
+            (meta.parent / "cancel.requested").touch()
+        elif cancel == "signal":
+            signal.raise_signal(signal.SIGINT)
+        original_terminate(proc)
+
+    monkeypatch.setattr(runner, "terminate_process_group", terminate)
+    prompt = tmp_path / "prompt"
+    prompt.write_text("check")
+    rc = runner.main(["start", "--prompt-file", str(prompt), "--timeout", "0.4", "--idle-timeout", "0.4"])
+    meta = json.loads(next((tmp_path / "cache" / "runs").glob("*/meta.json")).read_text())
+    expected = {"none": (124, "timed_out", True, "wall"),
+                "marker": (143, "cancelled", False, None), "signal": (130, "cancelled", False, None)}[cancel]
+    assert (rc, meta["status"], meta["timed_out"], meta["timeout_reason"]) == expected
+    assert meta["exit_code"] == rc
+
+
+def test_proxy_redactor_handles_known_variants_and_unknown_url_authorities():
+    runner = load_runner()
+    known = 'proxy-user:p"äss\\word@proxy.test:80'
+    escaped = json.dumps(known, ensure_ascii=True)[1:-1]
+    plain = "user@example.com git@github.com:org/repo.git"
+    text = f"{known} {escaped} SOCKS5H://p%40ss:s%40fe@[::1]:99999/path {plain}"
+    redacted = runner.redact_proxy_credentials(text, [known])
+    assert "proxy-user" not in redacted and "***@proxy.test:80" in redacted
+    assert "SOCKS5H://***@[::1]:99999/path" in redacted and plain in redacted
+    for port in ("abc", "99999"):
+        invalid = runner.redact_proxy_url(f"http://private:password@[::1]:{port}")
+        assert "private" not in invalid and "password" not in invalid
+    for scheme in ("http", "HTTPS", "socks4", "socks4a", "socks5", "SOCKS5H"):
+        assert runner.redact_proxy_credentials(f"{scheme}://user:pw@host/path") == f"{scheme}://***@host/path"
+
+
+@pytest.mark.parametrize("output_source", ["final_file", "events_fallback", "failure"])
+def test_transferable_artifacts_redact_proxy_credentials_before_truncation(
+    output_source, fake_runner_env, tmp_path,
+):
+    known = "wrapper-user:wrapper-secret@wrapper.test:123"
+    envfile = Path(fake_runner_env["HOME"]) / ".config" / "codex" / "clash-proxy.env"
+    envfile.parent.mkdir(parents=True)
+    envfile.write_text(f"export HTTPS_PROXY='{known}'\n")
+    credential = "p" * 200
+    long_url = f"https://private:{credential}@proxy.test:123"
+    escaped_known = 'another-user:another"secret@proxy.test:321'
+    escaped = json.dumps(escaped_known)[1:-1]
+    cmd_value = f'custom.proxy="{known}"'
+    body = f"first {long_url} then {known} and {escaped}"
+    stderr_prefix = "s" * 8190
+    unknown = "socks5h://stderr-user:stderr-secret@[::1]:abc"
+    huge_userinfo = "https://" + "u" * 70000 + ":last-secret@oversized.test"
+    make_fake_codex(Path(fake_runner_env["CODEX_BIN"]), before_response=f"""
+os.write(2, {stderr_prefix.encode()!r} + b'so')
+time.sleep(0.06)
+os.write(2, b'cks5h://stderr-user:std\\x1b[31merr-secret@[::1]:abc\\x1b[0m\\n')
+sys.stderr.write({huge_userinfo!r} + '\\n' + {escaped!r} + '\\n')
+sys.stderr.flush()
+print(json.dumps({{"type": "item.completed", "item": {{"type": "error", "message": {known!r}}}}}), flush=True)
+""")
+    env = {**fake_runner_env, "FAKE_CODEX_RESPONSE": body, "ALL_PROXY": escaped_known,
+           "FAKE_CODEX_STDERR": "", "FAKE_CODEX_SKIP_OUT_FILE": str(int(output_source != "final_file"))}
+    if output_source == "failure":
+        env.update(FAKE_CODEX_EXIT_CODE="7", FAKE_CODEX_ERROR_EVENT=long_url, FAKE_CODEX_EVENTS_MESSAGE=body)
+    result = run_cli(["start", "-c", cmd_value], env=env, input_text="check")
+    assert result.returncode == (7 if output_source == "failure" else 0)
+    run_dir = next((tmp_path / "cache" / "runs").iterdir())
+    sent = json.loads((tmp_path / "argv.json").read_text())["argv"]
+    assert cmd_value in sent
+    assert long_url in (run_dir / "events.jsonl").read_text()
+    assert known in (run_dir / "events.jsonl").read_text()
+    meta = json.loads((run_dir / "meta.json").read_text())
+    assert meta["progress"]["last_message_preview"].startswith("first https://***@proxy.test:123")
+    assert meta["output_source"] == ("events_fallback" if output_source == "failure" else output_source)
+    assert "***@wrapper.test:123" in " ".join(meta["command"])
+    assert stat.S_IMODE((run_dir / "last_message.md").stat().st_mode) == 0o600
+    safe_log = (run_dir / "stderr.log").read_text()
+    assert safe_log.startswith(stderr_prefix + "socks5h://***@[::1]:abc\n")
+    assert "***@proxy.test:321" in safe_log and unknown not in safe_log
+    for output in (result.stdout, result.stderr, safe_log, (run_dir / "last_message.md").read_text(),
+                   (run_dir / "meta.json").read_text()):
+        assert all(secret not in output for secret in (
+            credential[:100], "wrapper-secret", "stderr-secret", "another", "last-secret", "u" * 100,
+        ))
+
+
+def test_proxy_credentials_are_redacted_in_parser_status_and_maintenance(fake_runner_env, tmp_path):
+    secret = "https://private:example-secret@proxy.test:not-a-port"
+    no_scheme = "private:other-secret@proxy.test:invalid"
+    env = {**fake_runner_env, "HTTP_PROXY": no_scheme}
+    config = Path(env["HOME"]) / ".codex" / "config.toml"
+    config.parent.mkdir(parents=True)
+    config.write_text(f'proxy="{no_scheme}"\n')
+    fake = make_fake_codex(Path(env["CODEX_BIN"]))
+    shim = fake.read_text().replace(
+        'print("codex-cli 0.172.0-fake")', f'print({secret!r}); sys.stderr.write({no_scheme!r})',
+    )
+    fake.write_text(shim)
+    status = run_cli(["status"], env=env)
+    assert status.returncode == 0 and json.loads(status.stdout)["ok"] is True
+    assert "example-secret" not in status.stdout and "other-secret" not in status.stdout
+
+    commands = [
+        ["start", f"--unexpected={no_scheme}"],
+        ["start", "--image", secret],
+        ["start", "--write", "--cwd", secret],
+        ["runs", secret, "--json"],
+        ["cancel", no_scheme],
+        ["cleanup", no_scheme],
+    ]
+    for args in commands:
+        result = run_cli(args, env=env, input_text="check")
+        assert result.returncode != 0
+        assert "example-secret" not in result.stderr + result.stdout
+        assert "other-secret" not in result.stderr + result.stdout
+
+
+def test_unhandled_traceback_redacts_proxy_credentials(monkeypatch, capsys):
+    runner = load_runner()
+    monkeypatch.setenv("HTTPS_PROXY", "user:trace-secret@host:80")
+
+    def fail(args):
+        raise RuntimeError(os.environ["HTTPS_PROXY"])
+
+    monkeypatch.setattr(runner, "handle_status", fail)
+    assert runner.main(["status"]) == 1
+    stderr = capsys.readouterr().err
+    assert "Traceback" in stderr and "***@host:80" in stderr
+    assert "trace-secret" not in stderr
+
+
+def test_idle_expiry_rechecks_bound_rollout_before_terminating(fake_runner_env):
+    sessions = Path(fake_runner_env["HOME"]) / ".codex" / "sessions"
+    sessions.mkdir(parents=True)
+    rollout = sessions / "rollout-thread-id.jsonl"
+    rollout.write_bytes(b"old")
+    make_fake_codex(Path(fake_runner_env["CODEX_BIN"]), before_response=f"""
+time.sleep(0.16)
+with Path({str(rollout)!r}).open("ab") as stream:
+    stream.write(b"new")
+time.sleep(0.23)
+""")
+    result = run_cli(["reply", "thread-id", "--idle-timeout", "0.34"], env=fake_runner_env, input_text="check")
+    assert result.returncode == 0, result.stderr + result.stdout
+
+
+def test_rollout_watchdog_uses_rate_limits_and_resets_the_growth_baseline(tmp_path, monkeypatch):
+    runner = load_runner()
+    sampled_at = 0
+    monkeypatch.setattr(runner.time, "monotonic", lambda: sampled_at)
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    sessions = tmp_path / ".codex" / "sessions"
+    sessions.mkdir(parents=True)
+    rollout = sessions / "rollout-thread-id.jsonl"
+    watchdog = runner.RolloutActivity(tmp_path)
+    try:
+        assert not watchdog.check("thread-id")
+        rollout.write_bytes(b"old")
+        sampled_at = 1.9
+        assert not watchdog.check("thread-id")
+        rollout.write_bytes(b"existing content")
+        sampled_at = 2.0
+        assert not watchdog.check("thread-id")
+        with rollout.open("ab") as stream:
+            stream.write(b"new content")
+        sampled_at = 2.4
+        assert not watchdog.check("thread-id")
+        sampled_at = 2.5
+        assert watchdog.check("thread-id")
+        rollout.write_bytes(b"")
+        sampled_at = 3.0
+        assert not watchdog.check("thread-id")
+        rollout.write_bytes(b"small new append after truncation")
+        sampled_at = 3.5
+        assert watchdog.check("thread-id")
+    finally:
+        watchdog.close()
+
+
+def test_wall_limit_still_applies_during_continuous_byte_activity(fake_runner_env, tmp_path):
+    make_fake_codex(Path(fake_runner_env["CODEX_BIN"]), before_response="""
+for _ in range(50):
+    os.write(1, b"x")
+    time.sleep(0.07)
+""")
+    result = run_cli(["start", "--idle-timeout", "0.3", "--timeout", "0.7"],
+                     env=fake_runner_env, input_text="check")
+    assert result.returncode == 124
+    meta = json.loads(next((tmp_path / "cache" / "runs").glob("*/meta.json")).read_text())
+    assert meta["timeout_reason"] == "wall" and "total runtime" in result.stdout
+
+
+def test_raw_events_preserve_invalid_utf8_and_final_line_without_newline(fake_runner_env, tmp_path):
+    raw_line = b'{"type":"item.completed","item":{"type":"agent_message","text":"invalid \xff"}}'
+    make_fake_codex(Path(fake_runner_env["CODEX_BIN"]), before_response=f"""
+os.write(1, {raw_line!r})
+sys.exit(0)
+""")
+    result = run_cli(["start"], env=fake_runner_env, input_text="check")
+    assert result.returncode == 0
+    run_dir = next((tmp_path / "cache" / "runs").iterdir())
+    assert (run_dir / "events.jsonl").read_bytes() == raw_line
+    assert (run_dir / "last_message.md").read_text() == "invalid \ufffd"
+    assert json.loads((run_dir / "meta.json").read_text())["idle_timeout_seconds"] is None
+
+
+def test_sandbox_ceiling_is_parsed_once_and_reports_effective_configuration(fake_runner_env, tmp_path, monkeypatch):
+    runner = load_runner()
+    repo = init_git_repo(tmp_path / "repo")
+    for key, value in fake_runner_env.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setenv("CODEX_DELEGATE_MAX_SANDBOX", " workspace-write ")
+    original_parse = runner.parse_max_sandbox_ceiling
+    parsed = []
+
+    def parse(env=None):
+        value = original_parse(env)
+        parsed.append(value)
+        return value
+
+    monkeypatch.setattr(runner, "parse_max_sandbox_ceiling", parse)
+    prompt = tmp_path / "prompt"
+    prompt.write_text("check")
+    assert runner.main(["start", "--write", "--cwd", str(repo), "--prompt-file", str(prompt)]) == 0
+    assert parsed == ["workspace-write"]
+    status = run_cli(["status"], env={**fake_runner_env, "CODEX_DELEGATE_MAX_SANDBOX": " read-only "})
+    assert json.loads(status.stdout)["max_sandbox_ceiling"] == {"value": "read-only", "valid": True}
+
+
+def test_git_failure_diagnostic_redacts_credentials_before_returning(tmp_path, monkeypatch, capsys):
+    runner = load_runner()
+    repo = init_git_repo(tmp_path / "repo")
+    fake = make_fake_codex(tmp_path / "bin" / "codex")
+    monkeypatch.setenv("CODEX_BIN", str(fake))
+    monkeypatch.setenv("CODEX_DELEGATE_CACHE_DIR", str(tmp_path / "cache"))
+    original_git = runner.run_git
+
+    def fail_worktree_add(args, *, cwd=None):
+        if args[:2] == ["worktree", "add"]:
+            return subprocess.CompletedProcess(args, 1, "", "unable to fetch https://user:git-secret@proxy.test")
+        return original_git(args, cwd=cwd)
+
+    monkeypatch.setattr(runner, "run_git", fail_worktree_add)
+    prompt = tmp_path / "prompt"
+    prompt.write_text("check")
+    assert runner.main(["start", "--write", "--cwd", str(repo), "--prompt-file", str(prompt)]) == 2
+    diagnostic = capsys.readouterr().err
+    assert "https://***@proxy.test" in diagnostic and "git-secret" not in diagnostic
+
+
+def test_last_message_never_exposes_raw_credentials_midrun_or_on_publish_enospc(tmp_path, monkeypatch):
+    runner = load_runner()
+    fake = make_fake_codex(
+        tmp_path / "bin" / "codex",
+        before_response="""
+if out_file:
+    Path(out_file).write_text("midrun https://u:raw-secret@proxy.test/x", encoding="utf-8")
+time.sleep(0.35)
+""",
+    )
+    home = tmp_path / "home"
+    home.mkdir()
+    cache = tmp_path / "cache"
+    env = {
+        "HOME": str(home),
+        "PATH": str(fake.parent),
+        "CODEX_BIN": str(fake),
+        "CODEX_DELEGATE_CACHE_DIR": str(cache),
+        "FAKE_CODEX_RESPONSE": "final https://u:raw-secret@proxy.test/y",
+    }
+
+    # 1. Mid-run: last_message.md must stay empty (never raw) while Codex writes staged -o file.
+    proc = subprocess.Popen(
+        [sys.executable, str(SCRIPT_PATH), "start", "--skip-git-repo-check"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+    )
+    assert proc.stdin is not None
+    proc.stdin.write("check")
+    proc.stdin.close()
+    proc.stdin = None
+    seen_raw_written = False
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline and proc.poll() is None:
+        runs_dir = cache / "runs"
+        if runs_dir.is_dir():
+            for run_dir in runs_dir.iterdir():
+                raw_file = run_dir / ".last_message.raw.md"
+                last_file = run_dir / "last_message.md"
+                if raw_file.is_file() and last_file.is_file():
+                    if "raw-secret" in raw_file.read_text(encoding="utf-8"):
+                        seen_raw_written = True
+                        assert last_file.read_text(encoding="utf-8") == ""
+        if seen_raw_written:
+            break
+        time.sleep(0.02)
+    out, err = proc.communicate(timeout=10)
+    assert proc.returncode == 0, err + out
+    assert seen_raw_written
+    run_dir = next((cache / "runs").iterdir())
+    assert "raw-secret" not in (run_dir / "last_message.md").read_text(encoding="utf-8")
+    assert "https://***@proxy.test/y" in (run_dir / "last_message.md").read_text(encoding="utf-8")
+    assert not (run_dir / ".last_message.raw.md").exists()
+
+    # 2. Publish failure (ENOSPC): last_message.md remains empty (no raw secret), header emits output=none.
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("PATH", str(fake.parent))
+    monkeypatch.setenv("CODEX_BIN", str(fake))
+    monkeypatch.setenv("CODEX_DELEGATE_CACHE_DIR", str(tmp_path / "cache_enospc"))
+    monkeypatch.setenv("FAKE_CODEX_RESPONSE", "enospc https://u:raw-secret@proxy.test/z " + ("X" * 400))
+    orig_write_atomic = runner.write_private_text_atomic
+
+    def fail_last_message_publish(path, content):
+        if Path(path).name == "last_message.md":
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return orig_write_atomic(path, content)
+
+    monkeypatch.setattr(runner, "write_private_text_atomic", fail_last_message_publish)
+    prompt = tmp_path / "prompt.txt"
+    prompt.write_text("check", encoding="utf-8")
+    stdout_buf = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", stdout_buf)
+    rc = runner.main(["start", "--skip-git-repo-check", "--max-inline-bytes", "200", "--prompt-file", str(prompt)])
+    assert rc == 1
+    out_text = stdout_buf.getvalue()
+    assert "raw-secret" not in out_text
+    assert "| output=none]" in out_text
+    assert "Full output saved to:" not in out_text
+    assert "could NOT be saved" in out_text
+    enospc_run = next((tmp_path / "cache_enospc" / "runs").iterdir())
+    assert (enospc_run / "last_message.md").read_text(encoding="utf-8") == ""
+    assert not (enospc_run / ".last_message.raw.md").exists()
+    enospc_meta = json.loads((enospc_run / "meta.json").read_text(encoding="utf-8"))
+    assert enospc_meta["status"] == "failed"
+    assert enospc_meta["partial_output"] is True
+    assert any("Failed to publish last_message.md" in e for e in enospc_meta["errors"])
+
+
+def test_generic_redactor_masks_single_quoted_passwords_without_eating_adjacent_emails():
+    runner = load_runner()
+    redactor = runner.ProxyRedactor(("https://u:legacy-secret@proxy.local:8080",))
+    sample = (
+        "bare=http://u:pa'ss@proxy.local:8080 "
+        "comma=http://u:p',x@proxy.local:8080 "
+        "semi=https://u:p';x@proxy.local:8080 "
+        "paren=http://u:p')x@proxy.local:8080 "
+        "quoted='https://u:p'w@proxy.local:8443' "
+        "quoted_comma='http://u:p','x@proxy.local:8080' "
+        "adj=http://example.com,http://u:adj-secret@proxy.local:8080 "
+        "pair='http://example.com','alice@example.com' "
+        "ssh=git@github.com:org/repo.git"
+    )
+    redacted = redactor(sample)
+    for leaked in ("pa'ss", "p',x", "p';x", "p')x", "p'w", "adj-secret"):
+        assert leaked not in redacted
+    assert "bare=http://***@proxy.local:8080" in redacted
+    assert "comma=http://***@proxy.local:8080" in redacted
+    assert "semi=https://***@proxy.local:8080" in redacted
+    assert "paren=http://***@proxy.local:8080" in redacted
+    assert "quoted='https://***@proxy.local:8443'" in redacted
+    assert "quoted_comma='http://***@proxy.local:8080'" in redacted
+    assert "adj=http://example.com,http://***@proxy.local:8080" in redacted
+    assert "pair='http://example.com','alice@example.com'" in redacted
+    assert "ssh=git@github.com:org/repo.git" in redacted
+    # Legacy 160-char preview truncated before '@' must also be redacted via known proxy tail prefix.
+    legacy_preview = ("A" * 140) + " https://u:legacy-sec"
+    redacted_legacy = redactor(legacy_preview)
+    assert "legacy-sec" not in redacted_legacy
+    assert redacted_legacy.endswith(" https://***")
+
+    # Streaming stderr redactor split across quote/comma + EOF-truncated known proxy password.
+    stream = runner.StderrProxyRedactor(redactor)
+    chunks = [
+        "err http://u:p'",
+        ",x@proxy.local:8080 and http://example.com,http://u:adj-secret@proxy.local:8080 ",
+        "and 'http://example.com','alice@example.com' tail=https://u:legacy-sec",
+    ]
+    out = "".join(stream.feed(c) for c in chunks) + stream.feed("", final=True)
+    assert "p',x" not in out and "adj-secret" not in out and "legacy-sec" not in out
+    assert "err http://***@proxy.local:8080" in out
+    assert "http://example.com,http://***@proxy.local:8080" in out
+    assert "'http://example.com','alice@example.com'" in out
+    assert out.endswith("tail=https://***")
+
+
+def test_slow_rollout_scan_cannot_turn_wall_timeout_into_success(tmp_path, monkeypatch):
+    runner = load_runner()
+    fake = make_fake_codex(
+        tmp_path / "bin" / "codex",
+        before_response="""
+print(json.dumps({"type": "thread.started", "thread_id": "slow-scan-tid"}), flush=True)
+time.sleep(0.32)
+""",
+    )
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    (tmp_path / "home").mkdir()
+    monkeypatch.setenv("PATH", str(fake.parent))
+    monkeypatch.setenv("CODEX_BIN", str(fake))
+    monkeypatch.setenv("CODEX_DELEGATE_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setattr(runner, "find_thread_rollout", lambda home, tid: (time.sleep(0.40), None)[1])
+
+    prompt = tmp_path / "prompt.txt"
+    prompt.write_text("check", encoding="utf-8")
+    rc = runner.main([
+        "start", "--skip-git-repo-check", "--timeout", "0.18", "--idle-timeout", "1.0", "--prompt-file", str(prompt)
+    ])
+    assert rc == 124
+    meta = json.loads(next((tmp_path / "cache" / "runs").glob("*/meta.json")).read_text(encoding="utf-8"))
+    assert meta["status"] == "timed_out"
+    assert meta["timeout_reason"] == "wall"
+
+
+def test_short_idle_timeout_discovers_rollout_created_after_thread_started(fake_runner_env):
+    sessions = Path(fake_runner_env["HOME"]) / ".codex" / "sessions"
+    sessions.mkdir(parents=True)
+    rollout = sessions / "rollout-2026-12-02-late-tid.jsonl"
+    make_fake_codex(
+        Path(fake_runner_env["CODEX_BIN"]),
+        before_response=f"""
+print(json.dumps({{"type": "thread.started", "thread_id": "late-tid"}}), flush=True)
+time.sleep(0.22)
+rollout = Path({str(rollout)!r})
+rollout.write_bytes(b"first-bytes")
+for _ in range(4):
+    time.sleep(0.25)
+    with rollout.open("ab") as stream:
+        stream.write(b"more-bytes")
+""",
+    )
+    res = run_cli(["start", "--idle-timeout", "0.6"], env=fake_runner_env, input_text="check")
+    assert res.returncode == 0, res.stderr + res.stdout
+
+
+def test_finalize_preserves_already_cancelled_terminal_exit_code(tmp_path, monkeypatch):
+    runner = load_runner()
+    fake = make_fake_codex(
+        tmp_path / "bin" / "codex",
+        before_response="time.sleep(0.25)\n",
+    )
+    home = tmp_path / "home"
+    home.mkdir()
+    cache = tmp_path / "cache"
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("PATH", str(fake.parent))
+    monkeypatch.setenv("CODEX_BIN", str(fake))
+    monkeypatch.setenv("CODEX_DELEGATE_CACHE_DIR", str(cache))
+
+    orig_update = runner.update_run_meta_atomic
+    injected = {"done": False}
+
+    def inject_external_cancel(run_dir, meta_path, mutator):
+        # Simulate handle_cancel finishing terminal write (cancelled / 143) before runner's finalize().
+        if mutator.__name__ == "finalize" and not injected["done"]:
+            injected["done"] = True
+            orig_update(
+                run_dir,
+                meta_path,
+                lambda latest: {
+                    "status": "cancelled",
+                    "exit_code": 143,
+                    "finished_at": "2026-12-02T00:00:00Z",
+                    "errors": ["Cancelled via codex_run.py cancel."],
+                },
+            )
+            os.kill(os.getpid(), signal.SIGINT)
+        return orig_update(run_dir, meta_path, mutator)
+
+    monkeypatch.setattr(runner, "update_run_meta_atomic", inject_external_cancel)
+    prompt = tmp_path / "prompt.txt"
+    prompt.write_text("check", encoding="utf-8")
+    rc = runner.main(["start", "--skip-git-repo-check", "--prompt-file", str(prompt)])
+    assert rc == 143
+    meta = json.loads(next((cache / "runs").glob("*/meta.json")).read_text(encoding="utf-8"))
+    assert meta["status"] == "cancelled"
+    assert meta["exit_code"] == 143
+    assert meta["finished_at"] == "2026-12-02T00:00:00Z"
+    assert meta["timed_out"] is False
+    assert meta["timeout_reason"] is None
+
+
+def test_sigterm_during_blocked_final_stdout_releases_worktree_lock(tmp_path):
+    repo = init_git_repo(tmp_path / "repo")
+    fake = make_fake_codex(tmp_path / "bin" / "codex")
+    home = tmp_path / "home"
+    home.mkdir()
+    cache = tmp_path / "cache"
+    big_file = tmp_path / "big_reply.txt"
+    big_file.write_text("A" * (512 * 1024), encoding="utf-8")
+    env = {
+        "HOME": str(home),
+        "PATH": str(fake.parent) + os.pathsep + os.environ.get("PATH", ""),
+        "CODEX_BIN": str(fake),
+        "CODEX_DELEGATE_CACHE_DIR": str(cache),
+        "FAKE_CODEX_RESPONSE_FILE": str(big_file),
+    }
+    proc = subprocess.Popen(
+        [sys.executable, str(SCRIPT_PATH), "start", "--write", "--cwd", str(repo), "--max-inline-bytes", "1048576"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=env,
+    )
+    assert proc.stdin is not None
+    proc.stdin.write(b"check")
+    proc.stdin.close()
+
+    # Wait until terminal meta.json is written while we intentionally do NOT read stdout (full pipe blocks write).
+    run_id = None
+    deadline = time.monotonic() + 10.0
+    while time.monotonic() < deadline:
+        runs_dir = cache / "runs"
+        if runs_dir.is_dir():
+            for d in runs_dir.iterdir():
+                mf = d / "meta.json"
+                if mf.is_file():
+                    md = json.loads(mf.read_text(encoding="utf-8"))
+                    if md.get("status") == "succeeded":
+                        run_id = md["run_id"]
+                        break
+        if run_id is not None:
+            break
+        time.sleep(0.05)
+    assert run_id is not None
+
+    # Process must genuinely be blocked on stdout write after terminal meta.json was persisted.
+    time.sleep(0.15)
+    assert proc.poll() is None, "Expected runner to still be blocked on unread stdout pipe"
+    proc.terminate()
+    proc.wait(timeout=3.0)
+    if proc.stdout:
+        proc.stdout.close()
+    if proc.stderr:
+        proc.stderr.close()
+
+    clean = run_cli(["cleanup", run_id], env={k: v for k, v in env.items() if k != "FAKE_CODEX_RESPONSE_FILE"})
+    assert clean.returncode == 0, clean.stderr + clean.stdout
+    data = json.loads(clean.stdout)
+    assert run_id in data["cleaned"]
+
+
+def test_meta_structured_model_field_is_redacted(fake_runner_env, tmp_path):
+    res = run_cli(
+        ["start", "--skip-git-repo-check", "--model", "https://u:model-secret@proxy.test/v1"],
+        env=fake_runner_env,
+        input_text="check",
+    )
+    assert res.returncode == 0, res.stderr + res.stdout
+    meta_raw = next((tmp_path / "cache" / "runs").glob("*/meta.json")).read_text(encoding="utf-8")
+    assert "model-secret" not in meta_raw
+    meta = json.loads(meta_raw)
+    assert meta["model"] == "https://***@proxy.test/v1"
+
+
+def test_explicit_codex_bin_pointing_to_local_wrapper_resolves_underlying_binary(tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    sys_bin = tmp_path / "sys_bin"
+    real_codex = make_version_shim(sys_bin / "codex", "codex-cli 0.172.0-real")
+    local_wrapper = write_executable(
+        home / ".local" / "bin" / "codex",
+        f'#!/bin/sh\n# proxy wrapper\nexec "{real_codex}" "$@"\n',
+    )
+    env = {
+        "HOME": str(home),
+        "PATH": str(sys_bin),
+        "CODEX_BIN": str(local_wrapper),
+        "CODEX_DELEGATE_CACHE_DIR": str(tmp_path / "cache"),
+    }
+    res = run_cli(["status"], env=env)
+    assert res.returncode == 0, res.stderr
+    data = json.loads(res.stdout)
+    assert data["resolution_source"] == "CODEX_BIN"
+    assert data["resolved_binary"] == str(real_codex)
+    assert data["proxy_launcher"]["using_local_wrapper"] is True
+
+
+def test_config_defaults_reads_quoted_top_level_service_tier(tmp_path, monkeypatch):
+    runner = load_runner()
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    cfg = tmp_path / ".codex" / "config.toml"
+    cfg.parent.mkdir(parents=True)
+    cfg.write_text(
+        'developer_instructions = """\n'
+        'service_tier = "priority"\n'
+        '"""\n'
+        '"\\u0073ervice_tier" = """flex"""\n'
+        "'model' = '''gpt-6.2-sol'''\n",
+        encoding="utf-8",
+    )
+    parsed = runner.read_codex_config_defaults(tmp_path)
+    assert parsed["service_tier"] == "flex"
+    assert parsed["model"] == "gpt-6.2-sol"
+
+
+def test_rollout_rediscovery_after_vanishing_does_not_count_static_file_as_activity(tmp_path, monkeypatch):
+    runner = load_runner()
+    now_t = 0.0
+    monkeypatch.setattr(runner.time, "monotonic", lambda: now_t)
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    sessions = tmp_path / ".codex" / "sessions"
+    sessions.mkdir(parents=True)
+    rollout = sessions / "rollout-tid.jsonl"
+    rollout.write_bytes(b"initial")
+    watchdog = runner.RolloutActivity(tmp_path, allow_initial_discovery_activity=True)
+    try:
+        # First discovery of newly created non-empty rollout counts as initial activity.
+        assert watchdog.check("tid") is True
+        # File vanishes -> baseline cleared, returns False.
+        rollout.unlink()
+        now_t = 1.0
+        assert watchdog.check("tid") is False
+        # Static file reappears -> ever_bound is True, must NOT count as fresh activity.
+        rollout.write_bytes(b"initial")
+        now_t = 4.0
+        assert watchdog.check("tid") is False
+    finally:
+        watchdog.close()
+
+
+def test_popen_failure_concurrent_with_cancel_preserves_cancelled_status_and_exit_code(tmp_path, monkeypatch):
+    runner = load_runner()
+    fake = make_fake_codex(tmp_path / "bin" / "codex")
+    home = tmp_path / "home"
+    home.mkdir()
+    cache = tmp_path / "cache"
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("PATH", str(fake.parent))
+    monkeypatch.setenv("CODEX_BIN", str(fake))
+    monkeypatch.setenv("CODEX_DELEGATE_CACHE_DIR", str(cache))
+
+    def fail_popen_with_concurrent_cancel(*args, **kwargs):
+        run_dir = next((cache / "runs").iterdir())
+        (run_dir / "cancel.requested").write_text("cancel", encoding="utf-8")
+        raise OSError(errno.ENOENT, "No such file or directory")
+
+    monkeypatch.setattr(runner.subprocess, "Popen", fail_popen_with_concurrent_cancel)
+    prompt = tmp_path / "prompt.txt"
+    prompt.write_text("check", encoding="utf-8")
+    rc = runner.main(["start", "--skip-git-repo-check", "--prompt-file", str(prompt)])
+    assert rc == 143
+    meta = json.loads(next((cache / "runs").glob("*/meta.json")).read_text(encoding="utf-8"))
+    assert meta["status"] == "cancelled"
+    assert meta["exit_code"] == 143
+
+
+def test_cancel_during_reply_prebind_never_spawns_codex(tmp_path, monkeypatch):
+    runner = load_runner()
+    marker = tmp_path / "spawned.txt"
+    fake = make_fake_codex(
+        tmp_path / "bin" / "codex",
+        before_response=f"Path({str(marker)!r}).write_text('RAN', encoding='utf-8')\n",
+    )
+    home = tmp_path / "home"
+    home.mkdir()
+    cache = tmp_path / "cache"
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("PATH", str(fake.parent))
+    monkeypatch.setenv("CODEX_BIN", str(fake))
+    monkeypatch.setenv("CODEX_DELEGATE_CACHE_DIR", str(cache))
+
+    def slow_prebind_with_cancel(self, tid):
+        run_dir = next((cache / "runs").iterdir())
+        (run_dir / "cancel.requested").write_text("cancel", encoding="utf-8")
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    monkeypatch.setattr(runner.RolloutActivity, "prebind", slow_prebind_with_cancel)
+    prompt = tmp_path / "prompt.txt"
+    prompt.write_text("check", encoding="utf-8")
+    rc = runner.main(["reply", "tid-1", "--idle-timeout", "5", "--skip-git-repo-check", "--prompt-file", str(prompt)])
+    assert rc == 143
+    assert not marker.exists()
+    meta = json.loads(next((cache / "runs").glob("*/meta.json")).read_text(encoding="utf-8"))
+    assert meta["status"] == "cancelled"
+    assert meta["pid"] is None
+
+
+def test_idle_expiry_not_reclassified_when_recheck_crosses_wall_or_child_exits(tmp_path, monkeypatch):
+    runner = load_runner()
+    fake = make_fake_codex(
+        tmp_path / "bin" / "codex",
+        before_response="""
+print(json.dumps({"type": "thread.started", "thread_id": "idle-first-tid"}), flush=True)
+time.sleep(0.30)
+""",
+    )
+    home = tmp_path / "home"
+    home.mkdir()
+    cache = tmp_path / "cache"
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("PATH", str(fake.parent))
+    monkeypatch.setenv("CODEX_BIN", str(fake))
+    monkeypatch.setenv("CODEX_DELEGATE_CACHE_DIR", str(cache))
+
+    orig_check = runner.RolloutActivity.check
+
+    def slow_immediate_recheck(self, tid, *, immediate=False, max_wait=None):
+        if immediate:
+            time.sleep(0.22)
+            return False
+        return orig_check(self, tid, immediate=immediate, max_wait=max_wait)
+
+    monkeypatch.setattr(runner.RolloutActivity, "check", slow_immediate_recheck)
+    prompt = tmp_path / "prompt.txt"
+    prompt.write_text("check", encoding="utf-8")
+    rc = runner.main([
+        "start", "--skip-git-repo-check", "--idle-timeout", "0.18", "--timeout", "0.32", "--prompt-file", str(prompt)
+    ])
+    assert rc == 124
+    meta = json.loads(next((cache / "runs").glob("*/meta.json")).read_text(encoding="utf-8"))
+    assert meta["status"] == "timed_out"
+    assert meta["timeout_reason"] == "idle"
+
+
+def test_hung_post_exit_rollout_scan_unblocks_on_cancel_and_releases_worktree(tmp_path, monkeypatch):
+    runner = load_runner()
+    repo = init_git_repo(tmp_path / "repo")
+    fake = make_fake_codex(tmp_path / "bin" / "codex")
+    home = tmp_path / "home"
+    home.mkdir()
+    cache = tmp_path / "cache"
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("PATH", str(fake.parent))
+    monkeypatch.setenv("CODEX_BIN", str(fake))
+    monkeypatch.setenv("CODEX_DELEGATE_CACHE_DIR", str(cache))
+
+    def hung_rollout_read(home_arg, tid, *, rollout_path=None):
+        os.kill(os.getpid(), signal.SIGTERM)
+        time.sleep(5.0)
+        return None
+
+    monkeypatch.setattr(runner, "read_rollout_context_usage", hung_rollout_read)
+    prompt = tmp_path / "prompt.txt"
+    prompt.write_text("check", encoding="utf-8")
+    t0 = time.monotonic()
+    rc = runner.main(["start", "--write", "--cwd", str(repo), "--prompt-file", str(prompt)])
+    elapsed = time.monotonic() - t0
+    assert rc == 143
+    assert elapsed < 2.0
+    meta = json.loads(next((cache / "runs").glob("*/meta.json")).read_text(encoding="utf-8"))
+    assert meta["status"] == "cancelled"
+    clean = run_cli(["cleanup", meta["run_id"]], env={
+        "HOME": str(home), "PATH": str(fake.parent) + os.pathsep + os.environ.get("PATH", ""),
+        "CODEX_BIN": str(fake), "CODEX_DELEGATE_CACHE_DIR": str(cache),
+    })
+    assert clean.returncode == 0
+    assert meta["run_id"] in json.loads(clean.stdout)["cleaned"]
+
+
+def test_explicit_codex_bin_direct_node_script_at_local_bin_not_treated_as_shell_wrapper(tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    sys_bin = tmp_path / "sys_bin"
+    other_codex = make_version_shim(sys_bin / "codex", "codex-cli 0.172.0-other")
+    direct_cli = write_executable(
+        home / ".local" / "bin" / "codex",
+        "#!/usr/bin/env python3\nimport sys\nprint('codex-cli 0.172.0-direct')\n",
+    )
+    env = {
+        "HOME": str(home),
+        "PATH": str(sys_bin) + os.pathsep + os.environ.get("PATH", ""),
+        "CODEX_BIN": str(direct_cli),
+        "CODEX_DELEGATE_CACHE_DIR": str(tmp_path / "cache"),
+    }
+    res = run_cli(["status"], env=env)
+    assert res.returncode == 0, res.stderr
+    data = json.loads(res.stdout)
+    assert data["resolved_binary"] == str(direct_cli)
+    assert data["proxy_launcher"]["using_local_wrapper"] is False
+
+
+def test_nested_recursive_delegation_blocked_by_depth_guard(tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    cache = tmp_path / "cache"
+    captured_depth = tmp_path / "depth.txt"
+    fake = make_fake_codex(
+        tmp_path / "bin" / "codex",
+        before_response=f"Path({str(captured_depth)!r}).write_text(os.environ.get('CODEX_DELEGATE_DEPTH', ''), encoding='utf-8')",
+    )
+    prompt = tmp_path / "prompt.txt"
+    prompt.write_text("check depth", encoding="utf-8")
+    base_env = {
+        "HOME": str(home),
+        "PATH": str(fake.parent) + os.pathsep + os.environ.get("PATH", ""),
+        "CODEX_BIN": str(fake),
+        "CODEX_DELEGATE_CACHE_DIR": str(cache),
+    }
+
+    # Normal depth=0 run succeeds and exports CODEX_DELEGATE_DEPTH=1 to child
+    res_ok = run_cli(["start", "--skip-git-repo-check", "--prompt-file", str(prompt)], env=base_env)
+    assert res_ok.returncode == 0, res_ok.stderr
+    assert captured_depth.read_text(encoding="utf-8") == "1"
+
+    # Nested recursive call (CODEX_DELEGATE_DEPTH=1) is blocked before spawning child
+    nested_env = {**base_env, "CODEX_DELEGATE_DEPTH": "1"}
+    res_blocked = run_cli(["start", "--skip-git-repo-check", "--prompt-file", str(prompt)], env=nested_env)
+    assert res_blocked.returncode == 2
+    assert "CODEX_DELEGATE_DEPTH" in res_blocked.stderr
+
+
+def test_status_parses_multiline_toml_arrays_and_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """config.toml with multiline arrays, dates, and [[tables]] must parse cleanly on tomllib and fallback."""
     home = tmp_path / "home"
     sys_bin = tmp_path / "sys_bin"
     sys_bin.mkdir(parents=True)
@@ -2449,12 +4566,16 @@ def test_status_parses_multiline_toml_arrays_and_fallback(tmp_path: Path) -> Non
         '  "Codex"\n'
         "]\n"
         "last_checked = 2026-12-01\n"
+        "non_finite = nan\n"
         'model = "gpt-6-astra"\n'
         'model_reasoning_effort = "xhigh"\n'
         'service_tier = "default"\n'
         "\n"
         '[projects."/other"]\n'
         'model = "gpt-4.1-mini"\n'
+        "\n"
+        "[[mcp_servers]]\n"
+        'name = "should-not-leak-into-top-level"\n'
     )
     codex_cfg.write_text(raw_toml, encoding="utf-8")
 
@@ -2467,25 +4588,28 @@ def test_status_parses_multiline_toml_arrays_and_fallback(tmp_path: Path) -> Non
     assert cfg["model"] == "gpt-6-astra"
     assert cfg["model_reasoning_effort"] == "xhigh"
     assert cfg["reasoning_effort"] == "xhigh"
+    assert cfg["service_tier"] == "default"
     assert cfg["top_level"]["service_tier"] == "default"
+    assert "mcp_servers" not in cfg["top_level"]
+    assert "projects" not in cfg["top_level"]
     if sys.version_info >= (3, 11):
         assert cfg["top_level"]["notify"] == ["terminal-notifier", "-title", "Codex"]
         assert cfg["top_level"]["last_checked"] == "2026-12-01"
+        assert cfg["top_level"]["non_finite"] == "nan"
 
-    # Also verify Python < 3.11 fallback scanner handles multiline arrays (including nested `[`).
-    import importlib.util
-
-    spec = importlib.util.spec_from_file_location("codex_run_toml_fb", str(SCRIPT_PATH))
-    assert spec and spec.loader
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-
+    # Also verify Python < 3.11 fallback scanner handles multiline arrays (including nested `[`),
+    # multiline strings, and quoted keys without leaking table sections.
+    mod = load_runner()
     fallback_toml = (
+        'developer_instructions = """\n'
+        'service_tier = "priority"\n'
+        '"""\n'
         "notify = [\n"
         '  ["nested", "entry"],\n'
         '  "ok"\n'
         "]\n"
-        'model = "gpt-6-astra"\n'
+        '"\\u0073ervice_tier" = """flex"""\n'
+        "'model' = '''gpt-6-astra'''\n"
         'model_reasoning_effort = "high"\n'
         "\n"
         "[nested]\n"
@@ -2493,8 +4617,21 @@ def test_status_parses_multiline_toml_arrays_and_fallback(tmp_path: Path) -> Non
     )
     fb = mod._parse_toml_top_level_fallback(fallback_toml)
     assert "notify" not in fb
+    assert fb["service_tier"] == "flex"
     assert fb["model"] == "gpt-6-astra"
     assert fb["model_reasoning_effort"] == "high"
+
+    # Exercise read_codex_config_defaults with tomllib disabled (Python 3.9/3.10 path).
+    monkeypatch.setattr(mod, "tomllib", None)
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    fb_home = tmp_path / "fb_home"
+    fb_cfg = fb_home / ".codex" / "config.toml"
+    fb_cfg.parent.mkdir(parents=True)
+    fb_cfg.write_text(fallback_toml, encoding="utf-8")
+    parsed_fb = mod.read_codex_config_defaults(fb_home)
+    assert parsed_fb["service_tier"] == "flex"
+    assert parsed_fb["model"] == "gpt-6-astra"
+    assert parsed_fb["model_reasoning_effort"] == "high"
 
 
 def test_max_inline_bytes_env_override_and_validation(tmp_path: Path) -> None:
@@ -2536,23 +4673,22 @@ def test_max_inline_bytes_env_override_and_validation(tmp_path: Path) -> None:
     assert "[TRUNCATED:" not in res_cli_override.stdout
     assert reply_body in res_cli_override.stdout
 
-    # 3. Invalid env var fails fast with exit code 2.
-    res_bad_env = run_cli(
-        ["start"],
-        env={**base_env, "CODEX_DELEGATE_MAX_INLINE_BYTES": "not-a-number"},
-        input_text="Invalid env cap",
+    # 3. Invalid CLI --max-inline-bytes still fails fast even when env var is valid.
+    res_bad_cli = run_cli(
+        ["start", "--max-inline-bytes", "0"],
+        env={**base_env, "CODEX_DELEGATE_MAX_INLINE_BYTES": "600"},
+        input_text="Invalid CLI cap",
     )
-    assert res_bad_env.returncode == 2
-    assert "CODEX_DELEGATE_MAX_INLINE_BYTES" in res_bad_env.stderr
+    assert res_bad_cli.returncode == 2
+    assert "--max-inline-bytes" in res_bad_cli.stderr
 
-    res_zero_env = run_cli(
-        ["start"],
-        env={**base_env, "CODEX_DELEGATE_MAX_INLINE_BYTES": "0"},
-        input_text="Zero env cap",
-    )
-    assert res_zero_env.returncode == 2
-    assert "CODEX_DELEGATE_MAX_INLINE_BYTES" in res_zero_env.stderr
-
-
-
+    # 4. Invalid env var fails fast with exit code 2.
+    for bad_val in ("not-a-number", "0", "-10"):
+        res_bad_env = run_cli(
+            ["start"],
+            env={**base_env, "CODEX_DELEGATE_MAX_INLINE_BYTES": bad_val},
+            input_text=f"Invalid env cap {bad_val}",
+        )
+        assert res_bad_env.returncode == 2
+        assert "CODEX_DELEGATE_MAX_INLINE_BYTES" in res_bad_env.stderr
 

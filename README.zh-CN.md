@@ -17,6 +17,7 @@
   <p>
     <a href="README.md">English</a> · <strong>简体中文</strong>
     &nbsp;&nbsp;|&nbsp;&nbsp;
+    <a href="#5-秒看懂区别">效果对比</a> ·
     <a href="#快速开始">快速开始</a> ·
     <a href="#为什么用-antigravity-codex-plugin">痛点对比</a> ·
     <a href="#核心工作流">核心工作流</a> ·
@@ -24,6 +25,47 @@
     <a href="#cli-速查手册">CLI 速查</a>
   </p>
 </div>
+
+---
+
+## 5 秒看懂区别
+
+Codex 钻代码、抠边界的硬实力极强，**但直接和它聊常常像在啃“写给另一个 AGI 看的加密电报”**；而只靠单一 AI 又容易变成“一个 AI 的独角戏”，顺情附和或漏看底层角落。`antigravity-codex-plugin` 让前台 Antigravity 替你在后台驾驭 Codex，先对照源码核验真假、筛掉误报，再用大白话把因果讲透。
+
+<table>
+<tr>
+<th width="50%">直接硬啃 Codex（原生输出）</th>
+<th width="50%">使用 <code>antigravity-codex-plugin</code>（前台核验 + 说人话）</th>
+</tr>
+<tr>
+<td valign="top">
+
+```text
+is_meta_run_active: pid!=None short-circuits
+runner_pid check post-child exit -> false
+stale_running window; parse_events_jsonl
+events_fallback w/o turn.completed bypasses
+partial_output gate; also consider refactoring
+arg parser in L420 for cleaner dispatch.
+```
+
+- 满屏符号与内部变量名，人肉解码极累
+- 真 Bug 和没必要的风格挑刺混在一起
+- 每轮都得自己手贴背景、路径和约束红线
+
+</td>
+<td valign="top">
+
+**先说结论**：查出 **2 处真实可靠性隐患**（已逐行核验源码，顺手筛掉 1 条纯风格挑刺）：
+
+1. **收尾瞬间会误报卡死**：子进程刚退出、外层脚本还在写结果的那几毫秒，状态检查直接跳过了包装进程 PID，导致正在正常落盘的任务被误标成 `stale_running`。
+2. **截断日志漏打半成品警示**：走 `events.jsonl` 兜底恢复输出时，没检查是否有结束事件，中途断掉的内容会冒充完整结果放行。
+
+*Codex 完整原始记录保留在 `last_message.md` 中可随时点开核查。*
+
+</td>
+</tr>
+</table>
 
 ---
 
@@ -41,14 +83,14 @@ agy plugin install https://github.com/yss-off/antigravity-codex-plugin
 python3 ~/.gemini/config/plugins/antigravity-codex-plugin/skills/codex-delegate/scripts/codex_run.py status
 ```
 
-接着直接在任意 Antigravity `Conversation` 中用自然语言触发内置的 `codex-delegate` 与 `codex-roundtable` 技能即可：
+接着直接在任意 Antigravity `Conversation` 中用大白话交流即可——按当下场景自然切换协作模式：
 
-| 使用场景 | 对话中直接这样说 |
-| :--- | :--- |
-| **深度只读审计** | *“交给 Codex 在后台用 `xhigh` 深度审计这个模块的并发风险。”* |
-| **隔离 Worktree 改代码** | *“让 Codex 在隔离 Git Worktree 里重构重试逻辑，改完我先看 Diff。”* |
-| **三方圆桌讨论** | *“拉上 Codex 一起讨论缓存方案的架构权衡。”* |
-| **无偏对抗式审查** | *“开一个全新的 Codex 线程，对照决议文档对当前改动做对抗式审查。”* |
+| 协作模式 | 什么时候用 | 对话中直接这样说 |
+| :--- | :--- | :--- |
+| **轻量副驾排障**<br>`codex-delegate` | 顽固 Bug、高风险假设、改前快速找搭档挑刺 | *“这个重试 Bug 改了两次还没通，找个冷眼搭档深挖下根因，用人话给我讲清楚。”* |
+| **隔离 Worktree 改代码**<br>`codex-delegate --write` | 委派重构或修复，同时保证主工作区一尘不染 | *“在隔离 Git Worktree 里重构调度循环，跑完测试把改动和风险讲给我听，确认后再合。”* |
+| **背靠背三方圆桌**<br>`codex-roundtable` | 重要架构选型、复杂方案权衡、多模块排查 | *“这两个缓存方案拿不准，拉上 Codex 背靠背查完代码，把真实权衡摆出来我来拍板。”* |
+| **失忆冷眼终审**<br>`adversarial-review --fresh` | 改动完成后对照决议找真隐患，杜绝自己审自己放水 | *“开一个全新的 Codex 线程对照决议文档审查当前改动，筛掉鸡毛蒜皮，只汇报真隐患。”* |
 
 <details>
 <summary><b>其他安装方式：纯净运行时拷贝、开发者 <code>--link</code> 软链模式与无损回滚（<code>install_local.sh</code>）</b></summary>
@@ -83,15 +125,14 @@ cd antigravity-codex-plugin
 
 ## 为什么用 `antigravity-codex-plugin`？
 
-通过传统同步 MCP 工具调用 Codex，既会在 **3 分钟硬超时墙** 处被中途强杀，也容易在多智能体讨论中出现锚定偏误、礼貌性顺从与自我审查盲区。
+`antigravity-codex-plugin` 把两个**性格互补**的模型搭成班子——**擅长说人话、抓大局的前台 Antigravity 主帅 × 闷头深挖、冷酷较真的后台 Codex 特种兵**——实现真正的 **1 + 1 > 2**，并以零第三方依赖的工程底座保证这套配合稳定不翻车。
 
-| 核心痛点 | 传统同步调用 | 使用 `antigravity-codex-plugin` 之后 |
+| 核心痛点 | 单 AI 独角戏 / 硬啃 Codex / 同步 MCP | 使用 `antigravity-codex-plugin` 之后 |
 | :--- | :--- | :--- |
-| **深度审计与长排障** | 3 分钟强制中断，原始事件流灌满主 `Conversation` | 独立进程组异步后台运行（无超时上限），完成后返回 ≤ 8 KB 精简信封 |
-| **委派代码修改** | 直接改写当前主工作区，回滚成本高 | `--write` 默认在隔离临时 Git Worktree 中执行，审完 Diff 再决定合并或清理 |
-| **多轮三方讨论** | 提示词锚定、礼貌改口、堆砌机器黑话与套娃互调 | 同语种 `Neutral Brief`（含防套娃单方声明）+ 幕后 `Backstage Cross-Check`（上限 2 轮）+ 前台平实人话转译（机器标签仅留后台台账） |
-| **长对话上下文压缩** | `/compact` 后丢失既有事实与锁定结论 | 磁盘持久化三桶 `Roundtable Ledger`，≥ 100 万 Token 或切主题时平滑轮换线程 |
-| **实现后代码审查** | 参与设计的同一线程审查自己代码，存在确认偏误 | 强制在全新 `Codex Thread` 中执行 `adversarial-review --fresh` 对照 `Resolution Brief` 审计 |
+| **Codex 实力强但不说人话** | 直接看 Codex 输出满屏缩写黑话，还得人肉反复贴背景、写严密 Prompt | **前台人话操盘与双向转译**：对下替你把大白话补全成带路径与红线约束的精准指令；对上先核验源码筛掉假警报，再重构成“结论 → 日常因果 → 术语半句点破”的人话（附 `last_message.md` 原件兜底） |
+| **一个 AI 的独角戏** | 单一模型容易盲从附和、漏看边缘代码，写完自己审自己放水 | **双模型性格互补闭环**：顽固 Bug 走轻量副驾挑刺（`codex-delegate`），重大权衡走盲态 2–3 子轨并行圆桌 + 单轮缺口补查（`codex-roundtable`），改完后强制失忆全新线程冷眼终审（`adversarial-review --fresh`） |
+| **长任务强杀与黑盒焦虑** | 同步 MCP 3 分钟硬截断并刷爆主上下文；长耗时任务跑十几分钟毫无动静 | **异步进程组底座 + 进度透视**：无超时上限后台运行、`runs` 命令随时查实测步数与耗时、中断半成品显式打 `partial=true` 标签、≤ 8 KB 精简唤醒信封 |
+| **改坏主分支与压缩失忆** | 写操作直接弄脏当前工作区；`/compact` 后丢失决议或堆砌重复矛盾编号 | **隔离 Worktree + 双语持久化台账**：`--write` 默认隔离在临时 Git Worktree；三桶 `Roundtable Ledger` 自动按 `D1:` 编号覆盖去重、线程轮换保留护栏范围并自动匹配中英文模板 |
 
 ---
 
@@ -120,35 +161,47 @@ cd antigravity-codex-plugin
 | 组件 | 路径 | 职责说明 |
 | :--- | :--- | :--- |
 | **插件清单** | `plugin.json` | 注册 `antigravity-codex-plugin` 插件（`customization://antigravity-codex-plugin`），声明元数据与推荐提示词。 |
-| **极薄路由规则** | `rules/AGENTS.md` | 严格控制在 ≤ 3 非空行（无 YAML 头），将 Codex 任务无缝路由至异步后台插件。 |
-| **异步委派技能与运行器** | `skills/codex-delegate/` | 通过 `scripts/codex_run.py` 管理 `Codex Thread` 生命周期、隔离写操作与代码审查。 |
-| **三方圆桌技能与控制器** | `skills/codex-roundtable/` | 通过 `scripts/roundtable_ctl.py` 维护三桶 `Roundtable Ledger`、独立会话派生与 `Resolution Brief`。 |
+| **极薄路由规则** | `rules/AGENTS.md` | 严格控制在 ≤ 3 非空行（无 YAML 头），将显式委派、轻量副驾挑刺与三方圆桌路由至双模型异步插件。 |
+| **异步委派技能与运行器** | `skills/codex-delegate/` | 负责前台补全与核验转译，并通过 `scripts/codex_run.py` 管理 `Codex Thread`、`runs` 进度、隔离写操作与代码审查。 |
+| **三方圆桌技能与控制器** | `skills/codex-roundtable/` | 负责分档盲态并行调研，并通过 `scripts/roundtable_ctl.py` 维护双语三桶 `Roundtable Ledger`、独立会话派生与 `Resolution Brief`。 |
 
 ---
 
 ## CLI 速查手册
 
 <details>
-<summary><b>1. 委派运行器（<code>skills/codex-delegate/scripts/codex_run.py</code>）— 8 个子命令与示例</b></summary>
+<summary><b>1. 委派运行器（<code>skills/codex-delegate/scripts/codex_run.py</code>）— 9 个子命令与示例</b></summary>
 
 <br>
 
 | 子命令 | 默认沙箱 | 功能说明 |
 | :--- | :--- | :--- |
 | `status` | 只读探针 | 检查 Codex 启动器解析链、代理 TCP 连通性（`proxy_url`、`proxy_reachable`）、版本号、默认配置与缓存路径。 |
+| `runs` | 只读探针 | 查看运行中或最近任务进度（`runs [run_id]`、`--active`、`--last`、`--limit N`、`--json`），汇报已跑时长、完成命令数与 `partial_output` 标记。 |
 | `start` | `read-only` | 通过 `--prompt-file` 或标准输入（`-`）启动新 `Codex Thread`；支持 `--fresh`（默认关闭 Codex 持久记忆，可传 `--with-memories` 开启）、`--write`（隔离 Worktree）与 `--in-place`。 |
 | `reply` | `read-only` | 续接已有 `Codex Thread`（`<thread_id>` 或 `--last`），自动进入该线程未清理的隔离 Worktree 并强制沙箱边界。 |
 | `fork` | `read-only` | 从已有 `<thread_id>` 分叉出全新独立 `Codex Thread`（`--write` 默认分配全新隔离 Worktree）。 |
 | `review` | `read-only` | 代码缺陷与回归审查（支持 `--uncommitted`、`--base <branch>`、`--commit <sha>` 或经 `stdin`/`--prompt-file` 传入重点）。 |
-| `adversarial-review` | `read-only`（`--fresh`） | 审慎质疑视角的架构、回滚与边界漏测审查，默认隔离持久记忆，要求精确 `file:line` 引用，支持 `--spec <path>` 与 `--files <path>`（支持未跟踪文件）。 |
+| `adversarial-review` | `read-only`（`--fresh`） | 审慎质疑视角的架构、回滚与边界漏测审查，默认隔离持久记忆，要求精确 `file:line` 引用，支持 `--lang auto\|en\|zh`、`--spec <path>` 与 `--files <path>`（支持未跟踪文件）。 |
 | `cancel` | 进程组终止 | 向指定 `<run_id>` 的整个子进程组发送 `SIGTERM` → `SIGKILL` 并标记 `meta.json` 为已取消（绝不覆盖已结束任务状态）。 |
 | `cleanup` | Worktree 清理 | 按 `<run_id>` 或 `--all` 安全清理 `<cache_dir>/worktrees/` 下的临时 Git Worktree，不影响主工作区。 |
+
+五个执行子命令均支持 `--reasoning-effort`（`none`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`、`ultra`）和 `--service-tier <tier>`。运行器透传请求值并记录在 `meta.json`。服务档位由 1–32 个 ASCII 字母、数字、下划线或连字符组成。`--service-tier` 与顶层 `-c service_tier=...` 二选一。请使用完整长选项或文档列出的短选项，如 `-m` 和 `-i`。
+
+`--timeout <秒数>` 限制总运行时长。`--idle-timeout <秒数>` 在 stdout、stderr 均无新字节且本线程的 rollout 文件无新增内容时计空闲时间。两者都接受有限正数，默认关闭。超时退出码为 `124`，`runs --json` 显示原因 `wall` 或 `idle`。取消优先于超时。
+
+`CODEX_DELEGATE_MAX_SANDBOX` 接受 `read-only` 或 `workspace-write`。设为 `read-only` 时拒绝 `--write`、`--in-place` 和 `--add-dir`，只读续接仍可复用已有 Worktree。取消设置该变量即可移除上限。配错时可用 `status` 查看，也可继续使用 `runs`、`cancel` 和 `cleanup`。`CODEX_DELEGATE_MAX_INLINE_BYTES` 设置默认内联回复字节上限（`--max-inline-bytes` 优先；默认 `8192`，必须为正整数）。
+
+`status` 离线读取 `$CODEX_HOME/models_cache.json`，在 `model_catalog` 中显示可见模型及其能力。`CODEX_HOME` 默认为 `~/.codex`。缓存不可用时，目录会显示配置中的模型（如有）和降级原因。运行器在子进程环境中清除继承的 `CODEX_THREAD_ID` 和 `CODEX_SESSION_ID`，并设置 `NO_COLOR=1`。
+
+`last_message.md`、`stderr.log` 和运行器诊断会遮蔽代理凭据。`events.jsonl` 保存原始事件，`prompt.txt` 保存提交的提示词，请在本地保管这两份文件。
 
 ```bash
 RUNNER="$HOME/.gemini/config/plugins/antigravity-codex-plugin/skills/codex-delegate/scripts/codex_run.py"
 
-# 环境就绪预检
+# 环境就绪预检与运行中任务进度查看
 python3 "$RUNNER" status
+python3 "$RUNNER" runs --active
 
 # 发起高推理强度只读架构审计（后台运行无 3 分钟截断）
 python3 "$RUNNER" start --cwd . --reasoning-effort xhigh --prompt-file brief.md
@@ -182,9 +235,9 @@ python3 "$RUNNER" cleanup --all
 
 | 子命令 | 功能说明 |
 | :--- | :--- |
-| `init` | 在当前 `Conversation` 初始化三桶圆桌台账（`ledger.json` + `ledger.md`）。 |
+| `init` | 在当前 `Conversation` 初始化三桶圆桌台账（`ledger.json` + `ledger.md`，支持 `--lang auto\|en\|zh`）。 |
 | `show` | 单次调用恢复完整台账摘要（跨 `/btw` 升级与 `/compact` 均支持会话 ID 别名自动寻址）。 |
-| `update` | 更新活跃 `Codex Thread` ID、真实上下文占用（`--context-tokens`/`--context-window`）或净增量 Token（`--add-net-input-tokens`）与三桶条目。 |
+| `update` | 更新活跃 `Codex Thread` ID、真实上下文占用（`--context-tokens`/`--context-window`）或净增量 Token（`--add-net-input-tokens`）与三桶条目（支持 `D1:`/`H1:` 按编号原地覆盖更新）。 |
 | `rotate-check` | 检查是否因大议题切换、上下文占用 ≥ 70% 或累计净输入 ≥ 1,000,000 Token 建议轮换全新 `--fresh` `Codex Thread`。 |
 | `spawn` | 生成 `handoff_brief.md` 并调用 `ConversationService` 创建独立圆桌 `Conversation`（离线时自动降级输出可复制交接块）。 |
 | `reopen` | 将已结案台账重新打开为 `active`，便于实施前按最新讨论修订决议。 |
@@ -202,7 +255,7 @@ python3 "$RT_CTL" update --roundtable-id <id> --codex-thread-id <tid> --incremen
 python3 "$RT_CTL" rotate-check --roundtable-id <id>
 
 # 定稿生成 Resolution Brief 并获取回跳指令
-python3 "$RT_CTL" resolve --roundtable-id <id> --decision "--write 默认在隔离 Git Worktree 中执行" --verify "python3 -m pytest -v"
+python3 "$RT_CTL" resolve --roundtable-id <id> --decision "D1: --write 默认在隔离 Git Worktree 中执行" --verify "python3 -m pytest -v"
 ```
 
 </details>
@@ -213,8 +266,8 @@ python3 "$RT_CTL" resolve --roundtable-id <id> --decision "--write 默认在隔�
 <br>
 
 **环境要求**
-- **OpenAI Codex CLI**（`@openai/codex`），已完成登录鉴权（`codex --version`）。按固定优先级解析：`$CODEX_BIN` → `~/.local/bin/codex`（保留本机代理封装脚本如 `clash-proxy.env`）→ NVM 最新版 `@openai/codex` → 系统 `PATH`。
-- **Python 3.9+**（纯标准库实现，零第三方 `pip` 运行时依赖）。
+- 安装 **OpenAI Codex CLI**（`@openai/codex`）并完成登录。运行器依次查找 `$CODEX_BIN`、`~/.local/bin/codex`（含本地代理封装脚本）、NVM 中最新的 `@openai/codex` 和系统 `PATH`。在 macOS 上，最后查找系统及用户 Applications 目录内的 `Codex.app`。
+- **Python 3.9+**（纯标准库实现，零第三方 `pip` 运行时依赖，GitHub Actions 实测覆盖 Python 3.9–3.13）。
 - **Git**（用于代码库审查及 `--write` 隔离 Worktree 创建）。
 
 **安全护栏**
@@ -228,9 +281,10 @@ python3 "$RT_CTL" resolve --roundtable-id <id> --decision "--write 默认在隔�
 
 ---
 
-## 文档、测试与协议
+## 文档、社区与协议
 
 - **领域词汇表**：[GLOSSARY.md](GLOSSARY.md) — 定义六大核心统一语言术语（`Conversation`、`Codex Thread`、`Neutral Brief`、`Backstage Cross-Check`、`Roundtable Ledger`、`Resolution Brief`）。
-- **架构决策记录**：[docs/adr/](docs/adr/) — [ADR 0001](docs/adr/0001-cli-companion-over-sync-mcp.md)（零依赖 CLI 伴生运行器）与 [ADR 0002](docs/adr/0002-evidence-gated-roundtable-and-fresh-review.md)（证据门控幕后核验与 `--fresh` 审查）。
-- **自动化测试**：运行 `python3 -m pytest -v`（49 项测试覆盖插件清单、异步运行器、圆桌控制器、防套娃与人话转译规范及隔离 `$HOME` 安装/卸载/恢复流程）。
+- **架构决策记录**：[docs/adr/](docs/adr/) — [ADR 0001](docs/adr/0001-cli-companion-over-sync-mcp.md)（零依赖 CLI 伴生运行器）、[ADR 0002](docs/adr/0002-evidence-gated-roundtable-and-fresh-review.md)（证据门控幕后核验与 `--fresh` 审查）与 [ADR 0003](docs/adr/0003-pair-complementary-models-with-foreground-human-mediation.md)（双模型性格互补与前台人话中介）。
+- **版本与社区指南**：[更新日志（CHANGELOG.md）](CHANGELOG.md) · [贡献指南（CONTRIBUTING.md）](CONTRIBUTING.md) · [安全策略（SECURITY.md）](SECURITY.md)
+- **自动化测试**：运行 `python3 -m pytest -v`（GitHub Actions 自动覆盖 Python 3.9、3.11、3.12 与 3.13 测试矩阵）。
 - **开源协议**：[MIT](LICENSE) © 2026 Shuieng

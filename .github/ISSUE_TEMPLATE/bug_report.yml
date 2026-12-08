@@ -1,0 +1,44 @@
+name: Bug Report
+description: Report a bug in codex-delegate, codex-roundtable, or install_local.sh
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: component
+    attributes:
+      label: Affected component
+      options:
+        - codex-delegate (codex_run.py / SKILL.md)
+        - codex-roundtable (roundtable_ctl.py / SKILL.md)
+        - Local installer (scripts/install_local.sh)
+        - Routing rule / plugin manifest (rules/AGENTS.md / plugin.json)
+        - Documentation / visual assets
+    validations:
+      required: true
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Describe the unexpected behavior and what you expected instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Run `python3 ...` or trigger prompt in Antigravity
+        2. Observe error / unexpected output
+    validations:
+      required: true
+
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Environment & diagnostic output
+      description: Please share OS, Python version, Codex CLI version, and redacted output of `codex_run.py status` (remove any private paths, tokens, or repo code).
+      render: bash
+    validations:
+      required: false

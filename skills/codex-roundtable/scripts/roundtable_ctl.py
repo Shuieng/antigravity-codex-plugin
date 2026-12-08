@@ -10,22 +10,87 @@ try:
     import fcntl
 except ImportError:  # pragma: no cover - non-POSIX fallback
     fcntl = None  # type: ignore[assignment]
+import http.client
 import json
 import os
 import re
 import shlex
 import sys
+import tempfile
 import urllib.error
 import urllib.request
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
+
+RoundtableStatus = Literal["active", "resolved"]
+ArtifactLang = Literal["en", "zh"]
 
 DEFAULT_TOKEN_THRESHOLD = 1_000_000
 DEFAULT_CONTEXT_UTILIZATION_THRESHOLD = 0.70
 VALID_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+KEYED_ITEM_RE = re.compile(
+    r"^(?:(?:\[(?:Grounded|Hypothesis)\s*:[^\]]*\])\s*)*"
+    r"(?:\[([A-Za-z]{1,4}\d+(?:\.\d+)?)\]|([A-Za-z]{1,4}\d+(?:\.\d+)?)\s*[:：])\s*",
+    flags=re.IGNORECASE,
+)
 SELF_SCRIPT_PATH = Path(__file__).resolve()
 CODEX_RUN_PATH = SELF_SCRIPT_PATH.parents[2] / "codex-delegate" / "scripts" / "codex_run.py"
+
+
+def normalize_language(raw: str | None) -> str | None:
+    if raw is None:
+        return None
+    cleaned = raw.strip().lower()
+    if not cleaned or cleaned == "auto":
+        return None
+    if cleaned in ("zh", "zh-cn", "zh_cn", "zh-hans", "zh-tw", "chinese"):
+        return "zh"
+    if cleaned in ("en", "en-us", "en_us", "english"):
+        return "en"
+    raise ValueError(f"Unsupported --lang {raw!r}: choose 'auto', 'en', or 'zh'.")
+
+
+def detect_language_from_texts(*texts: Any) -> str:
+    for item in texts:
+        if isinstance(item, str) and CJK_RE.search(item):
+            return "zh"
+    return "en"
+
+
+def resolve_ledger_language(ledger: dict[str, Any], explicit: str | None = None, *extra_texts: Any) -> str:
+    norm = normalize_language(explicit)
+    if norm is not None:
+        ledger["language"] = norm
+        ledger["language_explicit"] = True
+        return norm
+    if ledger.get("language_explicit") and ledger.get("language") in ("en", "zh"):
+        return str(ledger["language"])
+    if ledger.get("language") == "zh":
+        return "zh"
+    candidates: list[Any] = [
+        ledger.get("topic"),
+        ledger.get("core_question"),
+        ledger.get("resolution_summary"),
+        *(ledger.get("verified_facts") or []),
+        *(ledger.get("falsifiable_claims") or []),
+        *(ledger.get("normative_tradeoffs") or []),
+        *(ledger.get("locked_decisions") or []),
+        *(ledger.get("scope_guardrails") or []),
+        *extra_texts,
+    ]
+    detected = detect_language_from_texts(*candidates)
+    ledger["language"] = detected
+    return detected
+
+
+def _extract_item_key(text: str) -> str | None:
+    m = KEYED_ITEM_RE.match(text.strip())
+    if not m:
+        return None
+    token = m.group(1) or m.group(2)
+    return token.upper() if token else None
 
 
 def utc_now_iso() -> str:
@@ -63,9 +128,15 @@ def generate_roundtable_id(topic: str) -> str:
 
 def atomic_write_text(path: Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.parent / f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp"
-    tmp_path.write_text(content, encoding="utf-8")
-    os.replace(tmp_path, path)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as tmp_file:
+            os.chmod(tmp_name, 0o600)
+            tmp_file.write(content)
+        os.replace(tmp_name, path)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp_name)
 
 
 def format_bullet_list(items: list[str], empty_label: str = "_(none yet)_") -> str:
@@ -75,9 +146,78 @@ def format_bullet_list(items: list[str], empty_label: str = "_(none yet)_") -> s
 
 
 def render_ledger_markdown(ledger: dict[str, Any]) -> str:
-    reasons = ", ".join(ledger.get("rotate_reasons") or []) or "none"
+    is_zh = ledger.get("language") == "zh"
+    reasons = ", ".join(ledger.get("rotate_reasons") or []) or ("无" if is_zh else "none")
     ctx_tokens = ledger.get("context_tokens")
     ctx_window = ledger.get("context_window")
+    empty_label = "_（暂无）_" if is_zh else "_(none yet)_"
+    open_tradeoff_empty = (
+        ("_（已全部结案）_" if is_zh else "_(all resolved)_")
+        if ledger.get("status") == "resolved"
+        else empty_label
+    )
+
+    if is_zh:
+        lines = [
+            f"# 圆桌台账 (Roundtable Ledger): {ledger['roundtable_id']}",
+            "",
+            f"- **议题**: {ledger['topic']}",
+            f"- **状态**: {ledger['status']}",
+            f"- **当前会话 ID (Conversation ID)**: {ledger.get('conversation_id') or 'none'}",
+            f"- **父会话 ID (Parent Conversation ID)**: {ledger.get('parent_conversation_id') or 'none'}",
+            f"- **活跃 Codex Thread ID**: {ledger.get('codex_thread_id') or 'none'}",
+            f"- **轮次**: {ledger.get('round_count', 0)}",
+            f"- **累计净输入 Token**: {ledger.get('cumulative_input_tokens', 0)} / {ledger.get('token_threshold', DEFAULT_TOKEN_THRESHOLD)}",
+        ]
+        if isinstance(ctx_tokens, int) and isinstance(ctx_window, int) and ctx_window > 0:
+            pct = (ctx_tokens / ctx_window) * 100.0
+            lines.append(f"- **上下文占用**: {ctx_tokens} / {ctx_window} ({pct:.1f}%)")
+        lines.extend(
+            [
+                f"- **建议轮换线程**: {'是' if ledger.get('rotate_recommended') else '否'} ({reasons})",
+                f"- **更新时间**: {ledger.get('updated_at', '')}",
+                "",
+            ]
+        )
+        if (ledger.get("core_question") or "").strip():
+            lines.extend(["## 核心问题", str(ledger["core_question"]).strip(), ""])
+        if ledger.get("scope_guardrails"):
+            lines.extend(["## 范围与硬性约束", format_bullet_list(ledger["scope_guardrails"], empty_label), ""])
+        if ledger.get("affected_scope"):
+            lines.extend(["## 影响范围", format_bullet_list(ledger["affected_scope"], empty_label), ""])
+        if ledger.get("verification_criteria"):
+            lines.extend(["## 验收标准", format_bullet_list(ledger["verification_criteria"], empty_label), ""])
+        lines.extend(
+            [
+                "## 1. 已核实事实",
+                format_bullet_list(ledger.get("verified_facts") or [], empty_label),
+                "",
+                "## 2. 可证伪技术判断",
+                format_bullet_list(ledger.get("falsifiable_claims") or [], empty_label),
+                "",
+                "## 3. 价值权衡与已锁定决议",
+                "### 未决权衡项",
+                format_bullet_list(ledger.get("normative_tradeoffs") or [], open_tradeoff_empty),
+                "",
+            ]
+        )
+        if ledger.get("resolved_tradeoffs"):
+            lines.extend(
+                [
+                    "### 已结案权衡项",
+                    format_bullet_list(ledger["resolved_tradeoffs"], empty_label),
+                    "",
+                ]
+            )
+        lines.extend(
+            [
+                "### 已锁定决议",
+                format_bullet_list(ledger.get("locked_decisions") or [], empty_label),
+                "",
+            ]
+        )
+        return "\n".join(lines)
+
     lines = [
         f"# Roundtable Ledger: {ledger['roundtable_id']}",
         "",
@@ -97,15 +237,27 @@ def render_ledger_markdown(ledger: dict[str, Any]) -> str:
             f"- **Rotate Recommended**: {'yes' if ledger.get('rotate_recommended') else 'no'} ({reasons})",
             f"- **Updated At**: {ledger.get('updated_at', '')}",
             "",
+        ]
+    )
+    if (ledger.get("core_question") or "").strip():
+        lines.extend(["## Core Question", str(ledger["core_question"]).strip(), ""])
+    if ledger.get("scope_guardrails"):
+        lines.extend(["## Scope & Hard Guardrails", format_bullet_list(ledger["scope_guardrails"], empty_label), ""])
+    if ledger.get("affected_scope"):
+        lines.extend(["## Affected Scope", format_bullet_list(ledger["affected_scope"], empty_label), ""])
+    if ledger.get("verification_criteria"):
+        lines.extend(["## Verification Criteria", format_bullet_list(ledger["verification_criteria"], empty_label), ""])
+    lines.extend(
+        [
             "## 1. Verified Facts",
-            format_bullet_list(ledger.get("verified_facts") or []),
+            format_bullet_list(ledger.get("verified_facts") or [], empty_label),
             "",
             "## 2. Falsifiable Technical Claims",
-            format_bullet_list(ledger.get("falsifiable_claims") or []),
+            format_bullet_list(ledger.get("falsifiable_claims") or [], empty_label),
             "",
             "## 3. Normative Trade-offs & Locked Decisions",
             "### Open Normative Trade-offs",
-            format_bullet_list(ledger.get("normative_tradeoffs") or []),
+            format_bullet_list(ledger.get("normative_tradeoffs") or [], open_tradeoff_empty),
             "",
         ]
     )
@@ -113,14 +265,14 @@ def render_ledger_markdown(ledger: dict[str, Any]) -> str:
         lines.extend(
             [
                 "### Resolved Trade-offs",
-                format_bullet_list(ledger["resolved_tradeoffs"]),
+                format_bullet_list(ledger["resolved_tradeoffs"], empty_label),
                 "",
             ]
         )
     lines.extend(
         [
             "### Locked Decisions",
-            format_bullet_list(ledger.get("locked_decisions") or []),
+            format_bullet_list(ledger.get("locked_decisions") or [], empty_label),
             "",
         ]
     )
@@ -129,11 +281,26 @@ def render_ledger_markdown(ledger: dict[str, Any]) -> str:
 
 @contextlib.contextmanager
 def ledger_lock(rt_dir: Path):
-    rt_dir.mkdir(parents=True, exist_ok=True)
+    cache_root_dir = rt_dir.parent.parent
+    try:
+        cache_root_dir.mkdir(mode=0o700, parents=True, exist_ok=False)
+    except FileExistsError:
+        pass
+    else:
+        cache_root_dir.chmod(0o700)
+    for directory in (rt_dir.parent, rt_dir):
+        if directory.is_symlink():
+            raise OSError(f"Refusing to traverse symlinked roundtable state directory: {directory}")
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        directory.chmod(0o700)
     lock_file = rt_dir / ".ledger.lock"
-    with lock_file.open("w", encoding="utf-8") as lf:
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    with os.fdopen(os.open(lock_file, flags, 0o600), "rb+") as lf:
         if fcntl is not None:
+            os.fchmod(lf.fileno(), 0o600)
             fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        else:  # pragma: no cover - non-POSIX fallback
+            lock_file.chmod(0o600)
         try:
             yield
         finally:
@@ -158,11 +325,19 @@ def new_ledger_record(
     parent_conversation_id: str | None,
     codex_thread_id: str | None,
     token_threshold: int = DEFAULT_TOKEN_THRESHOLD,
+    language: str | None = None,
+    core_question: str | None = None,
 ) -> dict[str, Any]:
     now = utc_now_iso()
+    norm_lang = normalize_language(language)
+    resolved_lang = norm_lang if norm_lang is not None else detect_language_from_texts(topic, core_question)
     return {
         "roundtable_id": roundtable_id,
+        "ledger_generation": uuid.uuid4().hex[:12],
         "topic": topic,
+        "language": resolved_lang,
+        "language_explicit": norm_lang is not None,
+        "core_question": (core_question or "").strip() or None,
         "status": "active",
         "created_at": now,
         "updated_at": now,
@@ -190,6 +365,7 @@ def new_ledger_record(
         "resolved_tradeoffs": [],
         "locked_decisions": [],
         "rejected_alternatives": [],
+        "scope_guardrails": [],
         "affected_scope": [],
         "verification_criteria": [],
         "resolution_summary": None,
@@ -279,13 +455,33 @@ def append_unique(existing: list[str], additions: list[str] | None) -> list[str]
     return result
 
 
-def clean_items(items: list[str] | None) -> list[str]:
-    result: list[str] = []
-    for raw in items or []:
+def upsert_unique(existing: list[str], additions: list[str] | None) -> list[str]:
+    result = list(existing)
+    for raw in additions or []:
         cleaned = raw.strip()
-        if cleaned and cleaned not in result:
+        if not cleaned:
+            continue
+        key = _extract_item_key(cleaned)
+        if key is not None:
+            replaced = False
+            deduped: list[str] = []
+            for item in result:
+                if _extract_item_key(item) == key:
+                    if not replaced:
+                        deduped.append(cleaned)
+                        replaced = True
+                else:
+                    deduped.append(item)
+            if not replaced:
+                deduped.append(cleaned)
+            result = deduped
+        elif cleaned not in result:
             result.append(cleaned)
     return result
+
+
+def clean_items(items: list[str] | None) -> list[str]:
+    return upsert_unique([], items)
 
 
 def evaluate_rotation(
@@ -307,8 +503,7 @@ def evaluate_rotation(
     )
     reasons: list[str] = []
     if (
-        threshold_override is None
-        and isinstance(ctx_tokens, int)
+        isinstance(ctx_tokens, int)
         and isinstance(ctx_window, int)
         and ctx_window > 0
     ):
@@ -330,25 +525,78 @@ def evaluate_rotation(
 
 def render_seed_summary(ledger: dict[str, Any], next_topic: str | None = None) -> str:
     effective_topic = next_topic.strip() if isinstance(next_topic, str) and next_topic.strip() else ledger["topic"]
+    is_zh = ledger.get("language") == "zh"
+    empty_label = "_（暂无）_" if is_zh else "_(none yet)_"
+    core_question = (ledger.get("core_question") or "").strip()
+    guardrails = list(ledger.get("scope_guardrails") or [])
+    affected_scope = list(ledger.get("affected_scope") or [])
+    verify_items = list(ledger.get("verification_criteria") or [])
+
+    if is_zh:
+        lines = [
+            f"# 全新 Codex Thread 轮换种子摘要 ({ledger['roundtable_id']})",
+            "",
+            f"- **当前议题**: {effective_topic}",
+            f"- **已完成轮次**: {ledger.get('round_count', 0)}",
+            "- **参与角色与输出要求**: 你正作为本次三方会谈的 Codex 参与方直接作答。请使用中文与仓库既定准确术语，直接查证一手源码与只读脚本并附上精确 `file:line` 或实测数据；无需迎合科普文风（前台负责面向用户的人话重构），未查清的缺口请直接标明而非死循环；严禁调用 `agy`、`antigravity` 或嵌套 `codex` CLI。",
+            "",
+        ]
+        if core_question:
+            lines.extend(["## 核心问题", core_question, ""])
+        if guardrails:
+            lines.extend(["## 范围与硬性约束（不可越界）", format_bullet_list(guardrails, empty_label), ""])
+        if affected_scope:
+            lines.extend(["## 影响范围", format_bullet_list(affected_scope, empty_label), ""])
+        if verify_items:
+            lines.extend(["## 验收条件", format_bullet_list(verify_items, empty_label), ""])
+        lines.extend(
+            [
+                "## 已核实事实（基准真值）",
+                format_bullet_list(ledger.get("verified_facts") or [], empty_label),
+                "",
+                "## 待证伪技术判断",
+                format_bullet_list(ledger.get("falsifiable_claims") or [], empty_label),
+                "",
+                "## 未决价值权衡",
+                format_bullet_list(ledger.get("normative_tradeoffs") or [], empty_label),
+                "",
+                "## 已锁定决议（无新证据不推翻）",
+                format_bullet_list(ledger.get("locked_decisions") or [], empty_label),
+            ]
+        )
+        return "\n".join(lines)
+
     lines = [
         f"# Fresh Codex Thread Seed Summary ({ledger['roundtable_id']})",
         "",
         f"- **Active Topic**: {effective_topic}",
         f"- **Prior Rounds Completed**: {ledger.get('round_count', 0)}",
-        "- **Peer Role & Prose**: You are answering directly as the Codex peer in this roundtable. Write complete, natural sentences in the user's language using established repository terminology; do not invoke `agy`, `antigravity`, or nested `codex` CLIs.",
+        "- **Peer Role & Precision**: You are answering directly as the Codex peer in this roundtable. Match the user's language using established repository terminology, cite exact `file:line` or read-only measurements, report remaining gaps explicitly rather than looping (foreground handles plain-language human synthesis), and do not invoke `agy`, `antigravity`, or nested `codex` CLIs.",
         "",
-        "## Verified Facts (Ground Truth)",
-        format_bullet_list(ledger.get("verified_facts") or []),
-        "",
-        "## Open Falsifiable Technical Claims",
-        format_bullet_list(ledger.get("falsifiable_claims") or []),
-        "",
-        "## Open Normative Trade-offs",
-        format_bullet_list(ledger.get("normative_tradeoffs") or []),
-        "",
-        "## Locked Decisions (Do Not Re-litigate Without New Evidence)",
-        format_bullet_list(ledger.get("locked_decisions") or []),
     ]
+    if core_question:
+        lines.extend(["## Core Question", core_question, ""])
+    if guardrails:
+        lines.extend(["## Scope & Hard Guardrails", format_bullet_list(guardrails, empty_label), ""])
+    if affected_scope:
+        lines.extend(["## Affected Scope", format_bullet_list(affected_scope, empty_label), ""])
+    if verify_items:
+        lines.extend(["## Verification Criteria", format_bullet_list(verify_items, empty_label), ""])
+    lines.extend(
+        [
+            "## Verified Facts (Ground Truth)",
+            format_bullet_list(ledger.get("verified_facts") or [], empty_label),
+            "",
+            "## Open Falsifiable Technical Claims",
+            format_bullet_list(ledger.get("falsifiable_claims") or [], empty_label),
+            "",
+            "## Open Normative Trade-offs",
+            format_bullet_list(ledger.get("normative_tradeoffs") or [], empty_label),
+            "",
+            "## Locked Decisions (Do Not Re-litigate Without New Evidence)",
+            format_bullet_list(ledger.get("locked_decisions") or [], empty_label),
+        ]
+    )
     return "\n".join(lines)
 
 
@@ -362,27 +610,35 @@ def cmd_init(args: argparse.Namespace, cache_root: Path) -> int:
         else generate_roundtable_id(topic)
     )
     rt_dir = cache_root / "roundtables" / rt_id
-    if (rt_dir / "ledger.json").exists() and not args.force:
-        print(
-            f"Error: Roundtable ledger {rt_id!r} already exists at {rt_dir / 'ledger.json'}. "
-            "Use 'show' or 'update', or pass --force to overwrite.",
-            file=sys.stderr,
+    with ledger_lock(rt_dir):
+        if (rt_dir / "ledger.json").exists() and not args.force:
+            print(
+                f"Error: Roundtable ledger {rt_id!r} already exists at {rt_dir / 'ledger.json'}. "
+                "Use 'show' or 'update', or pass --force to overwrite.",
+                file=sys.stderr,
+            )
+            return 1
+
+        conv_id = args.conversation_id
+        if conv_id is None:
+            conv_id = os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "").strip() or None
+
+        ledger = new_ledger_record(
+            roundtable_id=rt_id,
+            topic=topic,
+            conversation_id=conv_id,
+            parent_conversation_id=(args.parent_conversation_id or "").strip() or None,
+            codex_thread_id=(args.codex_thread_id or "").strip() or None,
+            token_threshold=args.token_threshold,
+            language=getattr(args, "lang", None),
+            core_question=getattr(args, "question", None),
         )
-        return 1
-
-    conv_id = args.conversation_id
-    if conv_id is None:
-        conv_id = os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "").strip() or None
-
-    ledger = new_ledger_record(
-        roundtable_id=rt_id,
-        topic=topic,
-        conversation_id=conv_id,
-        parent_conversation_id=(args.parent_conversation_id or "").strip() or None,
-        codex_thread_id=(args.codex_thread_id or "").strip() or None,
-        token_threshold=args.token_threshold,
-    )
-    json_path, md_path = save_ledger(rt_dir, ledger)
+        if getattr(args, "scope", None):
+            ledger["scope_guardrails"] = upsert_unique([], args.scope)
+        if getattr(args, "verify", None):
+            ledger["verification_criteria"] = upsert_unique([], args.verify)
+        resolve_ledger_language(ledger, getattr(args, "lang", None))
+        json_path, md_path = save_ledger(rt_dir, ledger)
     if args.json:
         print(json.dumps({"ledger": ledger, "ledger_json": str(json_path), "ledger_md": str(md_path)}, indent=2))
     else:
@@ -400,14 +656,32 @@ def cmd_init(args: argparse.Namespace, cache_root: Path) -> int:
 def cmd_show(args: argparse.Namespace, cache_root: Path) -> int:
     target_id = args.roundtable_id or args.roundtable_id_pos
     explicit_conv = (args.conversation_id or "").strip() or None
+    expected_gen = (getattr(args, "expected_generation", None) or "").strip() or None
     rt_dir = resolve_existing_roundtable_dir(cache_root, target_id, fallback_conv_id=explicit_conv)
+    preview_ledger: dict[str, Any] | None = None
+    if expected_gen:
+        preview_ledger = load_ledger(rt_dir)
+        if preview_ledger.get("ledger_generation") != expected_gen:
+            print(
+                f"Error: Roundtable ledger {preview_ledger['roundtable_id']!r} was reset to a newer generation "
+                f"({preview_ledger.get('ledger_generation') or 'none'} != {expected_gen}); refusing to rebind conversation_id.",
+                file=sys.stderr,
+            )
+            return 1
     if explicit_conv:
         with ledger_lock(rt_dir):
             ledger = load_ledger(rt_dir)
+            if expected_gen and ledger.get("ledger_generation") != expected_gen:
+                print(
+                    f"Error: Roundtable ledger {ledger['roundtable_id']!r} was reset to a newer generation "
+                    f"({ledger.get('ledger_generation') or 'none'} != {expected_gen}); refusing to rebind conversation_id.",
+                    file=sys.stderr,
+                )
+                return 1
             if sync_conversation_id(ledger, explicit_conv):
                 save_ledger(rt_dir, ledger)
     else:
-        ledger = load_ledger(rt_dir)
+        ledger = preview_ledger if preview_ledger is not None else load_ledger(rt_dir)
     if args.json:
         print(json.dumps(ledger, indent=2, ensure_ascii=False))
         return 0
@@ -541,7 +815,7 @@ def _cmd_update_locked(args: argparse.Namespace, rt_dir: Path) -> int:
     if args.set_facts is not None:
         ledger["verified_facts"] = clean_items(args.set_facts)
     if args.add_facts:
-        ledger["verified_facts"] = append_unique(ledger.get("verified_facts") or [], args.add_facts)
+        ledger["verified_facts"] = upsert_unique(ledger.get("verified_facts") or [], args.add_facts)
 
     # Bucket 2: Falsifiable Technical Claims
     if args.clear_claims:
@@ -549,7 +823,7 @@ def _cmd_update_locked(args: argparse.Namespace, rt_dir: Path) -> int:
     if args.set_claims is not None:
         ledger["falsifiable_claims"] = clean_items(args.set_claims)
     if args.add_claims:
-        ledger["falsifiable_claims"] = append_unique(ledger.get("falsifiable_claims") or [], args.add_claims)
+        ledger["falsifiable_claims"] = upsert_unique(ledger.get("falsifiable_claims") or [], args.add_claims)
 
     # Bucket 3a: Normative Trade-offs
     if args.clear_tradeoffs:
@@ -557,7 +831,7 @@ def _cmd_update_locked(args: argparse.Namespace, rt_dir: Path) -> int:
     if args.set_tradeoffs is not None:
         ledger["normative_tradeoffs"] = clean_items(args.set_tradeoffs)
     if args.add_tradeoffs:
-        ledger["normative_tradeoffs"] = append_unique(ledger.get("normative_tradeoffs") or [], args.add_tradeoffs)
+        ledger["normative_tradeoffs"] = upsert_unique(ledger.get("normative_tradeoffs") or [], args.add_tradeoffs)
 
     # Bucket 3b: Locked Decisions
     if args.clear_decisions:
@@ -565,7 +839,23 @@ def _cmd_update_locked(args: argparse.Namespace, rt_dir: Path) -> int:
     if args.set_decisions is not None:
         ledger["locked_decisions"] = clean_items(args.set_decisions)
     if args.add_decisions:
-        ledger["locked_decisions"] = append_unique(ledger.get("locked_decisions") or [], args.add_decisions)
+        ledger["locked_decisions"] = upsert_unique(ledger.get("locked_decisions") or [], args.add_decisions)
+
+    # Boundaries & context preserved across thread rotation
+    if getattr(args, "question", None) is not None:
+        ledger["core_question"] = args.question.strip() or None
+    if getattr(args, "set_scope", None) is not None:
+        ledger["affected_scope"] = clean_items(args.set_scope)
+    if getattr(args, "add_scope", None):
+        ledger["affected_scope"] = upsert_unique(ledger.get("affected_scope") or [], args.add_scope)
+    if getattr(args, "add_guardrails", None):
+        ledger["scope_guardrails"] = upsert_unique(ledger.get("scope_guardrails") or [], args.add_guardrails)
+    if getattr(args, "set_verify", None) is not None:
+        ledger["verification_criteria"] = clean_items(args.set_verify)
+    if getattr(args, "add_verify", None):
+        ledger["verification_criteria"] = upsert_unique(ledger.get("verification_criteria") or [], args.add_verify)
+
+    resolve_ledger_language(ledger, getattr(args, "lang", None))
 
     rotate, reasons = evaluate_rotation(ledger)
     ledger["rotate_recommended"] = rotate
@@ -654,15 +944,53 @@ def render_handoff_brief(
     custom_cache: bool = False,
 ) -> str:
     parent_id = ledger.get("parent_conversation_id") or "none"
+    is_zh = ledger.get("language") == "zh"
     q_self = shlex.quote(str(SELF_SCRIPT_PATH))
     q_codex = shlex.quote(str(CODEX_RUN_PATH))
     q_rt = shlex.quote(ledger["roundtable_id"])
     cache_flag = f" --cache-dir {shlex.quote(str(cache_root))}" if custom_cache else ""
+    gen_flag = (
+        f" --expected-generation {shlex.quote(str(ledger['ledger_generation']))}"
+        if ledger.get("ledger_generation")
+        else ""
+    )
+    combined_evidence = upsert_unique(ledger.get("verified_facts") or [], evidence_items)
+
+    if is_zh:
+        default_scope = [
+            "严格只读讨论：在决议定稿并收到用户单独的执行指令前，不得修改仓库文件、提交算力任务或触碰封存数据集。",
+        ]
+        effective_scope = upsert_unique(default_scope, upsert_unique(ledger.get("scope_guardrails") or [], scope_items))
+        lines = [
+            f"# 圆桌交接简报 (Handoff Brief): {ledger['topic']}",
+            "",
+            f"- **圆桌 ID**: `{ledger['roundtable_id']}`",
+            f"- **父会话 ID**: `{parent_id}`",
+            f"- **缓存根目录**: `{cache_root}`",
+            f"- **台账 JSON**: `{cache_root / 'roundtables' / ledger['roundtable_id'] / 'ledger.json'}`",
+            "",
+            "## 核心问题与背景",
+            question.strip() if question.strip() else ledger["topic"],
+            "",
+            "## 一手证据与文件线索",
+            format_bullet_list(combined_evidence, "_（直接查阅仓库一手源码与日志）_"),
+            "",
+            "## 范围与只读护栏",
+            format_bullet_list(effective_scope),
+            "",
+            "## 协议启动步骤",
+            "1. 激活 `codex-roundtable` 技能，全程使用中文编写 `Neutral Brief`、`Roundtable Ledger` 与面向用户的平实人话综合分析。",
+            f'2. 恢复台账状态并绑定当前 Conversation：`python3 {q_self}{cache_flag} show --roundtable-id {q_rt} --conversation-id "$ANTIGRAVITY_CONVERSATION_ID"{gen_flag}`',
+            f"3. 将首轮问题整理为无偏 `Neutral Brief`（声明 Codex 单方角色：直接使用中文和准确仓库术语基于一手证据作答、明确报告未查清缺口而非死循环、严禁调用 `agy`、`antigravity` 或嵌套 `codex` CLI），后台运行 `python3 {q_codex} start --fresh --cwd <repo_root> --prompt-file <neutral_brief.md>` 并同时独立查证源码（跨 ≥3 模块的复杂议题拆分为 2-3 个互不重叠子问题，Antigravity 侧派发限 8-12 步的只读 `research` 子智能体并行取证，Codex 保持单 `Codex Thread`，随后最多执行 1 轮针对性缺口补查）。",
+            f"4. 将 `[Grounded: ...]` / `[Hypothesis: ...]` 等机器标签留在后台台账中，面向用户先讲大白话结论与因果影响并保留原件链接；敲定后执行 `python3 {q_self}{cache_flag} resolve --roundtable-id {q_rt}{gen_flag}` 生成 `resolution_brief.md` 并回跳父会话。",
+            "",
+        ]
+        return "\n".join(lines)
+
     default_scope = [
         "Strict read-only deliberation: do not edit repository files, submit compute jobs, or touch sealed splits until settled and explicitly authorized.",
     ]
-    effective_scope = append_unique(default_scope, scope_items)
-    combined_evidence = append_unique(ledger.get("verified_facts") or [], evidence_items)
+    effective_scope = upsert_unique(default_scope, upsert_unique(ledger.get("scope_guardrails") or [], scope_items))
 
     lines = [
         f"# Roundtable Handoff Brief: {ledger['topic']}",
@@ -683,9 +1011,9 @@ def render_handoff_brief(
         "",
         "## Protocol Bootstrap",
         "1. Activate the `codex-roundtable` skill and match the user's active conversation language across the `Neutral Brief`, `Roundtable Ledger`, and plain-language user synthesis.",
-        f'2. Recover ledger state and bind this Conversation: `python3 {q_self}{cache_flag} show --roundtable-id {q_rt} --conversation-id "$ANTIGRAVITY_CONVERSATION_ID"`',
-        f"3. Frame Round 1 as an unbiased `Neutral Brief` (stating Codex's single-party peer role: answer directly in complete sentences and do not invoke `agy`, `antigravity`, or nested `codex` CLIs) via `python3 {q_codex} start --fresh --cwd <repo_root> --prompt-file <neutral_brief.md>` while investigating primary sources independently in parallel.",
-        f"4. Keep `[Grounded: ...]` / `[Hypothesis: ...]` tags backstage in the ledger, explain findings to the human in everyday prose, and when settled run `python3 {q_self}{cache_flag} resolve --roundtable-id {q_rt}` to emit `resolution_brief.md` and return to the parent Conversation.",
+        f'2. Recover ledger state and bind this Conversation: `python3 {q_self}{cache_flag} show --roundtable-id {q_rt} --conversation-id "$ANTIGRAVITY_CONVERSATION_ID"{gen_flag}`',
+        f"3. Frame Round 1 as an unbiased `Neutral Brief` (stating Codex's single-party peer role: answer directly using accurate repo terminology and exact `file:line` evidence, report remaining gaps rather than looping, and do not invoke `agy`, `antigravity`, or nested `codex` CLIs) via `python3 {q_codex} start --fresh --cwd <repo_root> --prompt-file <neutral_brief.md>` while investigating primary sources independently in parallel (for broad >= 3-module topics, decompose into 2-3 non-overlapping sub-questions across 8-12-step read-only `research` subagents on Antigravity and the single `Codex Thread`, followed by at most 1 targeted gap-fill pass).",
+        f"4. Keep `[Grounded: ...]` / `[Hypothesis: ...]` tags backstage in the ledger, explain findings to the human in everyday prose, and when settled run `python3 {q_self}{cache_flag} resolve --roundtable-id {q_rt}{gen_flag}` to emit `resolution_brief.md` and return to the parent Conversation.",
         "",
     ]
     return "\n".join(lines)
@@ -699,10 +1027,25 @@ def render_handoff_prompt(
     parent_conversation_id: str | None,
     cache_root: Path,
     custom_cache: bool,
+    language: str = "en",
+    ledger_generation: str | None = None,
 ) -> str:
     q_self = shlex.quote(str(SELF_SCRIPT_PATH))
     q_rt = shlex.quote(roundtable_id)
     cache_flag = f" --cache-dir {shlex.quote(str(cache_root))}" if custom_cache else ""
+    gen_flag = f" --expected-generation {shlex.quote(ledger_generation)}" if ledger_generation else ""
+    if language == "zh":
+        parent_note = (
+            f" 父会话：conversation://{parent_conversation_id}。"
+            if parent_conversation_id
+            else ""
+        )
+        return (
+            f"启动三方会谈（`codex-roundtable`），议题：{topic}。{parent_note}\n"
+            f'请先运行 `python3 {q_self}{cache_flag} show --roundtable-id {q_rt} --conversation-id "$ANTIGRAVITY_CONVERSATION_ID"{gen_flag}` 校验台账代际并挂载圆桌台账 `{roundtable_id}`，确认通过后再阅读自包含交接简报 `{brief_path}`。'
+            f"严格遵守只读双盲调研、无偏 `Neutral Brief`、证据门控幕后核验与前台人话转译，定稿后运行 "
+            f"`python3 {q_self}{cache_flag} resolve --roundtable-id {q_rt}{gen_flag}`。"
+        )
     parent_note = (
         f" Parent Conversation: conversation://{parent_conversation_id}."
         if parent_conversation_id
@@ -710,10 +1053,9 @@ def render_handoff_prompt(
     )
     return (
         f"Run a three-way roundtable (`codex-roundtable`) on: {topic}.{parent_note}\n"
-        f"Read the self-contained Handoff Brief at `{brief_path}` and attach to Roundtable Ledger "
-        f'`{roundtable_id}` (`python3 {q_self}{cache_flag} show --roundtable-id {q_rt} --conversation-id "$ANTIGRAVITY_CONVERSATION_ID"`). '
+        f'First run `python3 {q_self}{cache_flag} show --roundtable-id {q_rt} --conversation-id "$ANTIGRAVITY_CONVERSATION_ID"{gen_flag}` to verify ledger generation and attach to Roundtable Ledger `{roundtable_id}`, then read the self-contained Handoff Brief at `{brief_path}`. '
         f"Follow strict read-only dual investigation with an unbiased Neutral Brief, evidence-gated "
-        f"Backstage Cross-Check, plain-language human synthesis, and conclude with `python3 {q_self}{cache_flag} resolve --roundtable-id {q_rt}`."
+        f"Backstage Cross-Check, plain-language human synthesis, and conclude with `python3 {q_self}{cache_flag} resolve --roundtable-id {q_rt}{gen_flag}`."
     )
 
 
@@ -748,6 +1090,8 @@ def cmd_spawn(args: argparse.Namespace, cache_root: Path) -> int:
         rt_dir = cache_root / "roundtables" / rt_id
 
     brief_path = rt_dir / "handoff_brief.md"
+    scope_clean = clean_items(args.scope)
+    evidence_clean = clean_items(args.evidence)
     with ledger_lock(rt_dir):
         if raw_id and (rt_dir / "ledger.json").is_file():
             ledger = load_ledger(rt_dir)
@@ -765,20 +1109,33 @@ def cmd_spawn(args: argparse.Namespace, cache_root: Path) -> int:
                 conversation_id=None,
                 parent_conversation_id=parent_conv,
                 codex_thread_id=None,
+                language=getattr(args, "lang", None),
+                core_question=question_text or None,
             )
+
+        if question_text:
+            ledger["core_question"] = question_text
+        if scope_clean:
+            ledger["scope_guardrails"] = upsert_unique(ledger.get("scope_guardrails") or [], scope_clean)
+        # Mint a fresh generation on every spawn so a superseded spawn's Conversation cannot overwrite a newer spawn.
+        expected_gen = uuid.uuid4().hex[:12]
+        ledger["ledger_generation"] = expected_gen
+        resolve_ledger_language(ledger, getattr(args, "lang", None), question_text, *evidence_clean, *scope_clean)
 
         brief_content = render_handoff_brief(
             ledger=ledger,
             question=question_text,
-            evidence_items=clean_items(args.evidence),
-            scope_items=clean_items(args.scope),
+            evidence_items=evidence_clean,
+            scope_items=scope_clean,
             cache_root=cache_root,
             custom_cache=custom_cache,
         )
         if args.brief_out:
             atomic_write_text(Path(args.brief_out).expanduser().resolve(), brief_content)
         atomic_write_text(brief_path, brief_content)
+        spawn_token = uuid.uuid4().hex
         ledger["handoff_brief_path"] = str(brief_path)
+        ledger["pending_spawn_token"] = spawn_token
         save_ledger(rt_dir, ledger)
 
     title = (args.title or f"Roundtable: {ledger['topic']}").strip()
@@ -789,6 +1146,8 @@ def cmd_spawn(args: argparse.Namespace, cache_root: Path) -> int:
         parent_conversation_id=ledger.get("parent_conversation_id"),
         cache_root=cache_root,
         custom_cache=custom_cache,
+        language=str(ledger.get("language") or "en"),
+        ledger_generation=expected_gen,
     )
 
     ls_address = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
@@ -848,49 +1207,80 @@ def cmd_spawn(args: argparse.Namespace, cache_root: Path) -> int:
                 else:
                     fallback_reason = "CreateConversation response did not include conversation.id"
         except urllib.error.HTTPError as exc:
-            err_body = exc.read().decode("utf-8", errors="replace").strip()[:200]
-            detail = f" ({err_body})" if err_body else ""
+            try:
+                with exc:
+                    err_body = exc.read().decode("utf-8", errors="replace").strip()[:200]
+                detail = f" ({err_body})" if err_body else ""
+            except (http.client.HTTPException, OSError) as read_error:
+                detail = f" (could not read error response: {read_error})"
             fallback_reason = f"HTTP {exc.code} from ConversationService{detail}"
-        except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
+        except (http.client.HTTPException, OSError, json.JSONDecodeError) as exc:
             fallback_reason = f"ConversationService unreachable or invalid response: {exc}"
 
     if new_conv_id:
-        lock_file = rt_dir / ".ledger.lock"
-        rt_dir.mkdir(parents=True, exist_ok=True)
-        with lock_file.open("w", encoding="utf-8") as lf:
-            if fcntl is not None:
-                fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
-            latest_ledger = load_ledger(rt_dir) if (rt_dir / "ledger.json").is_file() else ledger
-            if not latest_ledger.get("conversation_id"):
-                latest_ledger["conversation_id"] = new_conv_id
-            latest_ledger["updated_at"] = utc_now_iso()
-            save_ledger(rt_dir, latest_ledger)
-            ledger = latest_ledger
+        ledger_bound = False
+        stale_ledger_reset = False
+        with ledger_lock(rt_dir):
+            if (rt_dir / "ledger.json").is_file():
+                latest_ledger = load_ledger(rt_dir)
+                if (
+                    latest_ledger.get("ledger_generation") == expected_gen
+                    and latest_ledger.get("pending_spawn_token") == spawn_token
+                ):
+                    latest_ledger.pop("pending_spawn_token", None)
+                    if not latest_ledger.get("conversation_id"):
+                        latest_ledger["conversation_id"] = new_conv_id
+                        ledger_bound = True
+                    latest_ledger["updated_at"] = utc_now_iso()
+                    save_ledger(rt_dir, latest_ledger)
+                    ledger = latest_ledger
+                else:
+                    stale_ledger_reset = True
+                    ledger = latest_ledger
+            else:
+                ledger.pop("pending_spawn_token", None)
+                ledger["conversation_id"] = new_conv_id
+                ledger["updated_at"] = utc_now_iso()
+                save_ledger(rt_dir, ledger)
+                ledger_bound = True
         link = f"[{title}](conversation://{new_conv_id})"
-        if args.json:
+        if stale_ledger_reset:
             print(
-                json.dumps(
-                    {
-                        "spawn_mode": "rpc",
-                        "roundtable_id": rt_id,
-                        "conversation_id": new_conv_id,
-                        "parent_conversation_id": ledger.get("parent_conversation_id"),
-                        "handoff_brief": str(brief_path),
-                        "conversation_link": link,
-                    },
-                    indent=2,
-                    ensure_ascii=False,
-                )
+                f"Warning: Roundtable ledger {rt_id!r} was reset or replaced while CreateConversation was in flight; "
+                f"skipped binding conversation {new_conv_id!r} to the newer ledger.",
+                file=sys.stderr,
             )
+        if args.json:
+            payload_out: dict[str, Any] = {
+                "spawn_mode": "rpc",
+                "roundtable_id": rt_id,
+                "conversation_id": new_conv_id,
+                "parent_conversation_id": ledger.get("parent_conversation_id"),
+                "handoff_brief": str(brief_path),
+                "conversation_link": link,
+                "ledger_bound": ledger_bound,
+            }
+            if stale_ledger_reset:
+                payload_out["warning"] = "ledger was reset concurrently; skipped binding conversation_id"
+            print(json.dumps(payload_out, indent=2, ensure_ascii=False))
             return 0
 
         print("spawn_mode: rpc")
         print(f"roundtable_id: {rt_id}")
         print(f"conversation_id: {new_conv_id}")
         print(f"parent_conversation_id: {ledger.get('parent_conversation_id') or 'none'}")
+        print(f"ledger_bound: {'true' if ledger_bound else 'false'}")
         print(f"handoff_brief: {brief_path}")
         print(f"conversation_link: {link}")
         return 0
+
+    with ledger_lock(rt_dir):
+        if (rt_dir / "ledger.json").is_file():
+            latest_ledger = load_ledger(rt_dir)
+            if latest_ledger.get("pending_spawn_token") == spawn_token:
+                latest_ledger.pop("pending_spawn_token", None)
+                save_ledger(rt_dir, latest_ledger)
+                ledger = latest_ledger
 
     if args.json:
         print(
@@ -941,16 +1331,85 @@ def render_resolution_brief(
 ) -> str:
     parent_id = ledger.get("parent_conversation_id")
     standalone = bool(ledger.get("standalone"))
+    is_zh = ledger.get("language") == "zh"
     decisions = ledger.get("locked_decisions") or []
     rejected = list(ledger.get("rejected_alternatives") or [])
-    if not rejected and ledger.get("falsifiable_claims"):
-        rejected = [f"Evaluated claim: {c}" for c in ledger["falsifiable_claims"]]
+    claims = list(ledger.get("falsifiable_claims") or [])
+    guardrails = list(ledger.get("scope_guardrails") or [])
     scope = ledger.get("affected_scope") or []
     review_cmd = _format_adversarial_review_cmd(ledger, brief_path)
+    effective_summary = summary if (summary is not None and summary.strip()) else ledger.get("resolution_summary")
+
+    if is_zh:
+        mandatory_review = f"实现完成后的强制全新线程（`--fresh`）对抗式审查：`{review_cmd}`"
+        verify_items = upsert_unique(ledger.get("verification_criteria") or [], [mandatory_review])
+        lines = [
+            f"# 决议简报 (Resolution Brief): {ledger['topic']}",
+            "",
+            f"- **圆桌 ID**: `{ledger['roundtable_id']}`",
+            f"- **定稿时间**: `{ledger['updated_at']}`",
+            f"- **当前会话 ID**: `{ledger.get('conversation_id') or 'none'}`",
+            f"- **父会话 ID**: `{parent_id or 'none'}`",
+            f"- **协同设计 Codex Thread ID**: `{ledger.get('codex_thread_id') or 'none'}` _（实现后审查禁止复用此线程）_",
+        ]
+        if parent_id and not standalone:
+            lines.append(f"- **返回链接**: [返回父会话 (Return to Parent Conversation)](conversation://{parent_id})")
+        lines.append("")
+
+        if isinstance(effective_summary, str) and effective_summary.strip():
+            lines.extend(["## 决议摘要", effective_summary.strip(), ""])
+
+        lines.extend(
+            [
+                "## 最终锁定决议",
+                format_bullet_list(decisions, "_（尚未记录显式决议）_"),
+                "",
+                "## 已否决方案与依据",
+                format_bullet_list(rejected, "_（未记录显式否决方案）_"),
+            ]
+        )
+        if claims:
+            lines.extend(
+                [
+                    "",
+                    "## 已评估或待核验的技术判断",
+                    format_bullet_list(claims),
+                ]
+            )
+        if ledger.get("verified_facts"):
+            lines.extend(
+                [
+                    "",
+                    "## 支撑性已核实事实",
+                    format_bullet_list(ledger["verified_facts"]),
+                ]
+            )
+        if guardrails:
+            lines.extend(
+                [
+                    "",
+                    "## 范围与硬性约束",
+                    format_bullet_list(guardrails),
+                ]
+            )
+
+        lines.extend(
+            [
+                "",
+                "## 影响范围",
+                format_bullet_list(scope, "_（实施阶段确认）_"),
+                "",
+                "## 验收标准",
+                format_bullet_list(verify_items),
+                "",
+            ]
+        )
+        return "\n".join(lines)
+
     mandatory_review = (
         f"Mandatory post-implementation check in a brand-new `--fresh` Codex Thread: `{review_cmd}`"
     )
-    verify_items = append_unique(ledger.get("verification_criteria") or [], [mandatory_review])
+    verify_items = upsert_unique(ledger.get("verification_criteria") or [], [mandatory_review])
 
     lines = [
         f"# Resolution Brief: {ledger['topic']}",
@@ -965,7 +1424,6 @@ def render_resolution_brief(
         lines.append(f"- **Return Link**: [Return to Parent Conversation](conversation://{parent_id})")
     lines.append("")
 
-    effective_summary = summary if (summary is not None and summary.strip()) else ledger.get("resolution_summary")
     if isinstance(effective_summary, str) and effective_summary.strip():
         lines.extend(["## Summary", effective_summary.strip(), ""])
 
@@ -978,12 +1436,28 @@ def render_resolution_brief(
             format_bullet_list(rejected, "_(no rejected alternatives recorded)_"),
         ]
     )
+    if claims:
+        lines.extend(
+            [
+                "",
+                "## Evaluated / Open Technical Claims",
+                format_bullet_list(claims),
+            ]
+        )
     if ledger.get("verified_facts"):
         lines.extend(
             [
                 "",
-                "### Supporting Verified Facts",
+                "## Supporting Verified Facts",
                 format_bullet_list(ledger["verified_facts"]),
+            ]
+        )
+    if guardrails:
+        lines.extend(
+            [
+                "",
+                "## Scope & Hard Guardrails",
+                format_bullet_list(guardrails),
             ]
         )
 
@@ -1025,12 +1499,30 @@ def cmd_reopen(args: argparse.Namespace, cache_root: Path) -> int:
 def cmd_resolve(args: argparse.Namespace, cache_root: Path) -> int:
     target_id = args.roundtable_id or args.roundtable_id_pos
     rt_dir = resolve_existing_roundtable_dir(cache_root, target_id)
+    expected_gen = (getattr(args, "expected_generation", None) or "").strip() or None
+    if expected_gen:
+        preview = load_ledger(rt_dir)
+        if preview.get("ledger_generation") != expected_gen:
+            print(
+                f"Error: Roundtable ledger {preview['roundtable_id']!r} was reset to a newer generation "
+                f"({preview.get('ledger_generation') or 'none'} != {expected_gen}); refusing to resolve.",
+                file=sys.stderr,
+            )
+            return 1
     with ledger_lock(rt_dir):
         return _cmd_resolve_locked(args, rt_dir)
 
 
 def _cmd_resolve_locked(args: argparse.Namespace, rt_dir: Path) -> int:
     ledger = load_ledger(rt_dir)
+    expected_gen = (getattr(args, "expected_generation", None) or "").strip() or None
+    if expected_gen and ledger.get("ledger_generation") != expected_gen:
+        print(
+            f"Error: Roundtable ledger {ledger['roundtable_id']!r} was reset to a newer generation "
+            f"({ledger.get('ledger_generation') or 'none'} != {expected_gen}); refusing to resolve.",
+            file=sys.stderr,
+        )
+        return 1
 
     if args.parent_conversation_id is not None:
         new_parent = args.parent_conversation_id.strip() or None
@@ -1045,29 +1537,30 @@ def _cmd_resolve_locked(args: argparse.Namespace, rt_dir: Path) -> int:
     if args.replace_decisions:
         ledger["locked_decisions"] = clean_items(args.decisions)
     elif args.decisions:
-        ledger["locked_decisions"] = append_unique(ledger.get("locked_decisions") or [], args.decisions)
+        ledger["locked_decisions"] = upsert_unique(ledger.get("locked_decisions") or [], args.decisions)
 
     if args.replace_rejected:
         ledger["rejected_alternatives"] = clean_items(args.rejected)
     elif args.rejected:
-        ledger["rejected_alternatives"] = append_unique(
+        ledger["rejected_alternatives"] = upsert_unique(
             ledger.get("rejected_alternatives") or [], args.rejected
         )
 
     if args.replace_scope:
         ledger["affected_scope"] = clean_items(args.scope)
     elif args.scope:
-        ledger["affected_scope"] = append_unique(ledger.get("affected_scope") or [], args.scope)
+        ledger["affected_scope"] = upsert_unique(ledger.get("affected_scope") or [], args.scope)
 
     if args.replace_verify:
         ledger["verification_criteria"] = clean_items(args.verify)
     elif args.verify:
-        ledger["verification_criteria"] = append_unique(
+        ledger["verification_criteria"] = upsert_unique(
             ledger.get("verification_criteria") or [], args.verify
         )
 
     if args.summary is not None:
         ledger["resolution_summary"] = args.summary.strip() or None
+    resolve_ledger_language(ledger, getattr(args, "lang", None))
     if args.base is not None:
         ledger["review_base"] = args.base.strip() or None
     if args.files:
@@ -1157,6 +1650,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="roundtable_ctl.py",
         description="Manage Three-Bucket Roundtable Ledgers, dedicated Conversation spawning, and Resolution Briefs.",
+        epilog=(
+            "State & Rotation:\n"
+            "  show / update / resolve auto-sync $ANTIGRAVITY_CONVERSATION_ID (preserving prior aliases across /compact or /btw).\n"
+            "  ROTATE_RECOMMENDED triggers at >=70% context utilization (--context-tokens/--context-window), >=1,000,000 net input tokens, or --new-topic."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument(
         "--cache-dir",
@@ -1169,6 +1668,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_init = subparsers.add_parser("init", parents=[common], help="Initialize a new Roundtable Ledger")
     p_init.add_argument("--roundtable-id", "--id", dest="roundtable_id", default=None, help="Explicit roundtable ID (auto-generated if omitted)")
     p_init.add_argument("--topic", "-t", default="General Roundtable", help="Roundtable discussion topic")
+    p_init.add_argument("--lang", default=None, help="Artifact language ('auto', 'en', or 'zh'; auto-detects from topic/content)")
+    p_init.add_argument("--question", default=None, help="Core question preserved across thread rotations")
+    p_init.add_argument("--scope", action="append", default=None, help="Scope guardrail item preserved across thread rotations (repeatable)")
+    p_init.add_argument("--verify", action="append", default=None, help="Verification criterion preserved across thread rotations (repeatable)")
     p_init.add_argument("--conversation-id", default=None, help="Host Conversation ID (defaults to $ANTIGRAVITY_CONVERSATION_ID)")
     p_init.add_argument("--parent-conversation-id", default=None, help="Parent Conversation ID for lineage/return link")
     p_init.add_argument("--codex-thread-id", default=None, help="Initial Codex Thread ID if already started")
@@ -1180,12 +1683,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_show.add_argument("roundtable_id_pos", nargs="?", default=None, help="Optional positional roundtable ID")
     p_show.add_argument("--roundtable-id", "--id", dest="roundtable_id", default=None, help="Target roundtable ID (falls back to $ANTIGRAVITY_CONVERSATION_ID)")
     p_show.add_argument("--conversation-id", default=None, help="Bind or look up ledger by host Conversation ID")
+    p_show.add_argument(
+        "--expected-generation",
+        default=None,
+        help="Optional ledger generation guard emitted by spawn so stale Conversations cannot rebind a reset ledger",
+    )
     p_show.set_defaults(handler=cmd_show)
 
     p_update = subparsers.add_parser("update", parents=[common], help="Update Roundtable Ledger buckets and metadata")
     p_update.add_argument("roundtable_id_pos", nargs="?", default=None, help="Optional positional roundtable ID")
     p_update.add_argument("--roundtable-id", "--id", dest="roundtable_id", default=None, help="Target roundtable ID")
     p_update.add_argument("--topic", default=None, help="Update roundtable topic")
+    p_update.add_argument("--lang", default=None, help="Set or override artifact language ('auto', 'en', or 'zh')")
+    p_update.add_argument("--question", default=None, help="Set or update core question preserved across thread rotations")
     p_update.add_argument("--new-topic", nargs="?", const=True, default=None, help="Mark a major topic shift (triggers rotation unless --rotated is set)")
     p_update.add_argument("--conversation-id", default=None, help="Explicitly rebind host Conversation ID (archives old ID as alias)")
     p_update.add_argument("--parent-conversation-id", default=None, help="Update parent Conversation ID")
@@ -1202,18 +1712,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_update.add_argument("--context-window", type=int, default=None, help="Model context window size in tokens (> 0)")
     p_update.add_argument("--context-utilization-threshold", type=float, default=None, help="Context occupancy ratio in (0, 1] that triggers rotation (default: 0.70)")
     p_update.add_argument("--token-threshold", type=int, default=None, help="Override fallback cumulative token rotation threshold (> 0)")
-    p_update.add_argument("--add-fact", "--verified-fact", "--add-verified-fact", dest="add_facts", action="append", default=None, help="Append a Verified Fact (repeatable)")
+    p_update.add_argument("--add-fact", "--verified-fact", "--add-verified-fact", dest="add_facts", action="append", default=None, help="Upsert a Verified Fact (repeatable)")
     p_update.add_argument("--set-facts", nargs="*", default=None, help="Replace all Verified Facts")
     p_update.add_argument("--clear-facts", action="store_true", default=False, help="Clear all Verified Facts")
-    p_update.add_argument("--add-claim", "--falsifiable-claim", "--add-falsifiable-claim", dest="add_claims", action="append", default=None, help="Append a Falsifiable Technical Claim (repeatable)")
+    p_update.add_argument("--add-claim", "--falsifiable-claim", "--add-falsifiable-claim", dest="add_claims", action="append", default=None, help="Upsert a Falsifiable Technical Claim (repeatable)")
     p_update.add_argument("--set-claims", nargs="*", default=None, help="Replace all Falsifiable Technical Claims")
     p_update.add_argument("--clear-claims", action="store_true", default=False, help="Clear all Falsifiable Technical Claims")
-    p_update.add_argument("--add-tradeoff", "--normative-tradeoff", "--add-normative-tradeoff", dest="add_tradeoffs", action="append", default=None, help="Append an Open Normative Trade-off (repeatable)")
+    p_update.add_argument("--add-tradeoff", "--normative-tradeoff", "--add-normative-tradeoff", dest="add_tradeoffs", action="append", default=None, help="Upsert an Open Normative Trade-off (repeatable)")
     p_update.add_argument("--set-tradeoffs", nargs="*", default=None, help="Replace all Open Normative Trade-offs")
     p_update.add_argument("--clear-tradeoffs", action="store_true", default=False, help="Clear all Open Normative Trade-offs")
-    p_update.add_argument("--add-decision", "--locked-decision", "--add-locked-decision", dest="add_decisions", action="append", default=None, help="Append a Locked Decision (repeatable)")
+    p_update.add_argument("--add-decision", "--locked-decision", "--add-locked-decision", dest="add_decisions", action="append", default=None, help="Upsert a Locked Decision (keyed IDs like D1: replace old entries; repeatable)")
     p_update.add_argument("--set-decisions", nargs="*", default=None, help="Replace all Locked Decisions")
     p_update.add_argument("--clear-decisions", action="store_true", default=False, help="Clear all Locked Decisions")
+    p_update.add_argument("--add-scope", dest="add_scope", action="append", default=None, help="Upsert an affected scope item preserved across rotations (repeatable)")
+    p_update.add_argument("--set-scope", nargs="*", default=None, help="Replace affected scope items")
+    p_update.add_argument("--add-guardrail", dest="add_guardrails", action="append", default=None, help="Upsert a scope guardrail preserved across rotations (repeatable)")
+    p_update.add_argument("--add-verify", dest="add_verify", action="append", default=None, help="Upsert a verification criterion preserved across rotations (repeatable)")
+    p_update.add_argument("--set-verify", nargs="*", default=None, help="Replace verification criteria")
     p_update.set_defaults(handler=cmd_update)
 
     p_rotate = subparsers.add_parser(
@@ -1235,6 +1750,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_spawn.add_argument("roundtable_id_pos", nargs="?", default=None, help="Optional positional roundtable ID")
     p_spawn.add_argument("--roundtable-id", "--id", dest="roundtable_id", default=None, help="Existing or explicit roundtable ID")
     p_spawn.add_argument("--topic", "-t", default=None, help="Roundtable topic")
+    p_spawn.add_argument("--lang", default=None, help="Artifact language ('auto', 'en', or 'zh'; auto-detects from topic/question)")
     p_spawn.add_argument("--title", default=None, help="Dedicated Conversation title")
     p_spawn.add_argument("--question", "--context", dest="question", default=None, help="Core question/context for the Handoff Brief")
     p_spawn.add_argument("--context-file", default=None, help="Path to file with additional context")
@@ -1266,7 +1782,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_resolve.add_argument("roundtable_id_pos", nargs="?", default=None, help="Optional positional roundtable ID")
     p_resolve.add_argument("--roundtable-id", "--id", dest="roundtable_id", default=None, help="Target roundtable ID")
+    p_resolve.add_argument("--lang", default=None, help="Artifact language ('auto', 'en', or 'zh')")
     p_resolve.add_argument("--conversation-id", default=None, help="Explicit host Conversation ID (auto-syncs $ANTIGRAVITY_CONVERSATION_ID)")
+    p_resolve.add_argument(
+        "--expected-generation",
+        default=None,
+        help="Optional ledger generation guard emitted by spawn so stale Conversations cannot resolve a reset ledger",
+    )
     p_resolve.add_argument("--decision", "--final-decision", dest="decisions", action="append", default=None, help="Final locked decision item (repeatable)")
     p_resolve.add_argument("--replace-decisions", action="store_true", default=False, help="Replace existing locked decisions instead of appending (for amending)")
     p_resolve.add_argument("--rejected", "--rejected-alternative", dest="rejected", action="append", default=None, help="Rejected alternative with evidence (repeatable)")
