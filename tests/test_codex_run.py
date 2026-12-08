@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import ast
 import errno
 import io
 import json
 import os
+import shutil
 import signal
 import stat
 import subprocess
@@ -954,9 +956,15 @@ def test_default_xdg_cache_resolution_and_jsonl_message_fallback(tmp_path: Path)
 
     # 1. Default ~/.cache/codex-delegate when neither --cache-dir, CODEX_DELEGATE_CACHE_DIR, nor XDG_CACHE_HOME is set
     # Also test fallback to events.jsonl agent_message when -o file is not written by codex
+    path_entries = [str(fake_codex.parent), str(Path(sys.executable).parent)]
+    python3_bin = shutil.which("python3")
+    if python3_bin:
+        py3_dir = str(Path(python3_bin).parent)
+        if py3_dir not in path_entries:
+            path_entries.append(py3_dir)
     env_default = {
         "HOME": str(home),
-        "PATH": f"{fake_codex.parent}:{Path(sys.executable).parent}",
+        "PATH": os.pathsep.join(path_entries),
         "FAKE_CODEX_SKIP_OUT_FILE": "1",
         "FAKE_CODEX_RESPONSE": "Recovered from events.jsonl stream.",
     }
@@ -1626,30 +1634,77 @@ _PY39_STDLIB_FALLBACK = frozenset(
 )
 
 
+_OPTIONAL_PY311_STDLIB = frozenset({"tomllib"})
+
+
 def _stdlib_module_names() -> frozenset[str]:
     if sys.version_info >= (3, 10) and hasattr(sys, "stdlib_module_names"):
         return frozenset(sys.stdlib_module_names)
     return _PY39_STDLIB_FALLBACK
 
 
+def _iter_try_body_imports(stmts: list[ast.stmt]) -> list[ast.AST]:
+    found: list[ast.AST] = []
+    for stmt in stmts:
+        if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+            found.append(stmt)
+        elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        else:
+            for child in ast.iter_child_nodes(stmt):
+                if isinstance(child, ast.stmt):
+                    found.extend(_iter_try_body_imports([child]))
+    return found
+
+
 def test_delegate_skill_md_and_runner_stdlib_contract() -> None:
-    import ast
     import re
 
     # 1. Verify codex_run.py uses strictly Python 3.9+ stdlib modules and never exposes sandbox-bypass flags
     source = SCRIPT_PATH.read_text(encoding="utf-8")
     tree = ast.parse(source, filename=str(SCRIPT_PATH), feature_version=(3, 9))
-    imported_roots: set[str] = set()
+
+    guarded_import_ids: set[int] = set()
     for node in ast.walk(tree):
+        if isinstance(node, ast.Try):
+            catches_import_error = any(
+                h.type is None
+                or (isinstance(h.type, ast.Name) and h.type.id in {"ImportError", "ModuleNotFoundError"})
+                or (
+                    isinstance(h.type, ast.Tuple)
+                    and any(
+                        isinstance(elt, ast.Name) and elt.id in {"ImportError", "ModuleNotFoundError"}
+                        for elt in h.type.elts
+                    )
+                )
+                for h in node.handlers
+            )
+            if catches_import_error:
+                for imp in _iter_try_body_imports(node.body):
+                    guarded_import_ids.add(id(imp))
+
+    stdlib_names = _stdlib_module_names()
+    disallowed_non_stdlib: set[str] = set()
+    disallowed_py39: set[str] = set()
+    for node in ast.walk(tree):
+        is_guarded = id(node) in guarded_import_ids
         if isinstance(node, ast.Import):
-            for alias in node.names:
-                imported_roots.add(alias.name.split(".")[0])
+            roots = [alias.name.split(".")[0] for alias in node.names]
         elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
-            imported_roots.add(node.module.split(".")[0])
-    non_stdlib = imported_roots - _stdlib_module_names()
-    assert not non_stdlib, f"Third-party imports forbidden in codex_run.py: {non_stdlib}"
-    assert not (imported_roots - _PY39_STDLIB_FALLBACK), (
-        f"Imports must also exist in Python 3.9 fallback set: {imported_roots - _PY39_STDLIB_FALLBACK}"
+            roots = [node.module.split(".")[0]]
+        else:
+            continue
+        for root in roots:
+            if is_guarded and root in _OPTIONAL_PY311_STDLIB:
+                continue
+            if root not in stdlib_names:
+                disallowed_non_stdlib.add(root)
+            if root not in _PY39_STDLIB_FALLBACK:
+                disallowed_py39.add(root)
+
+    assert not disallowed_non_stdlib, f"Third-party imports forbidden in codex_run.py: {disallowed_non_stdlib}"
+    assert not disallowed_py39, (
+        f"Imports must also exist in Python 3.9 fallback set: {disallowed_py39}"
     )
     assert "--dangerously-bypass-approvals-and-sandbox" not in source
 
@@ -4492,4 +4547,148 @@ def test_nested_recursive_delegation_blocked_by_depth_guard(tmp_path):
     res_blocked = run_cli(["start", "--skip-git-repo-check", "--prompt-file", str(prompt)], env=nested_env)
     assert res_blocked.returncode == 2
     assert "CODEX_DELEGATE_DEPTH" in res_blocked.stderr
+
+
+def test_status_parses_multiline_toml_arrays_and_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """config.toml with multiline arrays, dates, and [[tables]] must parse cleanly on tomllib and fallback."""
+    home = tmp_path / "home"
+    sys_bin = tmp_path / "sys_bin"
+    sys_bin.mkdir(parents=True)
+    make_fake_codex(sys_bin / "codex")
+
+    codex_cfg = home / ".codex" / "config.toml"
+    codex_cfg.parent.mkdir(parents=True, exist_ok=True)
+    raw_toml = (
+        "# Multiline array before scalar defaults\n"
+        "notify = [\n"
+        '  "terminal-notifier",\n'
+        '  "-title",\n'
+        '  "Codex"\n'
+        "]\n"
+        "last_checked = 2026-12-01\n"
+        "non_finite = nan\n"
+        'model = "gpt-6-astra"\n'
+        'model_reasoning_effort = "xhigh"\n'
+        'service_tier = "default"\n'
+        "\n"
+        '[projects."/other"]\n'
+        'model = "gpt-4.1-mini"\n'
+        "\n"
+        "[[mcp_servers]]\n"
+        'name = "should-not-leak-into-top-level"\n'
+    )
+    codex_cfg.write_text(raw_toml, encoding="utf-8")
+
+    env = {"HOME": str(home), "PATH": str(sys_bin)}
+    res = run_cli(["status"], env=env)
+    assert res.returncode == 0, res.stderr
+    data = json.loads(res.stdout)
+
+    cfg = data["config"]
+    assert cfg["model"] == "gpt-6-astra"
+    assert cfg["model_reasoning_effort"] == "xhigh"
+    assert cfg["reasoning_effort"] == "xhigh"
+    assert cfg["service_tier"] == "default"
+    assert cfg["top_level"]["service_tier"] == "default"
+    assert "mcp_servers" not in cfg["top_level"]
+    assert "projects" not in cfg["top_level"]
+    if sys.version_info >= (3, 11):
+        assert cfg["top_level"]["notify"] == ["terminal-notifier", "-title", "Codex"]
+        assert cfg["top_level"]["last_checked"] == "2026-12-01"
+        assert cfg["top_level"]["non_finite"] == "nan"
+
+    # Also verify Python < 3.11 fallback scanner handles multiline arrays (including nested `[`),
+    # multiline strings, and quoted keys without leaking table sections.
+    mod = load_runner()
+    fallback_toml = (
+        'developer_instructions = """\n'
+        'service_tier = "priority"\n'
+        '"""\n'
+        "notify = [\n"
+        '  ["nested", "entry"],\n'
+        '  "ok"\n'
+        "]\n"
+        '"\\u0073ervice_tier" = """flex"""\n'
+        "'model' = '''gpt-6-astra'''\n"
+        'model_reasoning_effort = "high"\n'
+        "\n"
+        "[nested]\n"
+        'model = "should-not-override"\n'
+    )
+    fb = mod._parse_toml_top_level_fallback(fallback_toml)
+    assert "notify" not in fb
+    assert fb["service_tier"] == "flex"
+    assert fb["model"] == "gpt-6-astra"
+    assert fb["model_reasoning_effort"] == "high"
+
+    # Exercise read_codex_config_defaults with tomllib disabled (Python 3.9/3.10 path).
+    monkeypatch.setattr(mod, "tomllib", None)
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    fb_home = tmp_path / "fb_home"
+    fb_cfg = fb_home / ".codex" / "config.toml"
+    fb_cfg.parent.mkdir(parents=True)
+    fb_cfg.write_text(fallback_toml, encoding="utf-8")
+    parsed_fb = mod.read_codex_config_defaults(fb_home)
+    assert parsed_fb["service_tier"] == "flex"
+    assert parsed_fb["model"] == "gpt-6-astra"
+    assert parsed_fb["model_reasoning_effort"] == "high"
+
+
+def test_max_inline_bytes_env_override_and_validation(tmp_path: Path) -> None:
+    """CODEX_DELEGATE_MAX_INLINE_BYTES configures default cap; CLI flag takes precedence."""
+    home = tmp_path / "home"
+    sys_bin = tmp_path / "sys_bin"
+    sys_bin.mkdir(parents=True)
+    make_fake_codex(sys_bin / "codex")
+
+    reply_body = "ENV_CAP_START\n" + ("a" * 1600) + "\nENV_CAP_END"
+    reply_file = tmp_path / "reply.md"
+    reply_file.write_text(reply_body, encoding="utf-8")
+
+    cache_dir = tmp_path / "cache"
+    base_env = {
+        "HOME": str(home),
+        "PATH": str(sys_bin),
+        "CODEX_DELEGATE_CACHE_DIR": str(cache_dir),
+        "FAKE_CODEX_RESPONSE_FILE": str(reply_file),
+    }
+
+    # 1. Env var triggers truncation when smaller than response.
+    res_env_cap = run_cli(
+        ["start"],
+        env={**base_env, "CODEX_DELEGATE_MAX_INLINE_BYTES": "600"},
+        input_text="Check env cap truncation",
+    )
+    assert res_env_cap.returncode == 0, res_env_cap.stderr
+    assert "[TRUNCATED:" in res_env_cap.stdout
+    assert "inline limit 600 bytes" in res_env_cap.stdout
+
+    # 2. Explicit CLI --max-inline-bytes overrides env var.
+    res_cli_override = run_cli(
+        ["start", "--max-inline-bytes", "4000"],
+        env={**base_env, "CODEX_DELEGATE_MAX_INLINE_BYTES": "600"},
+        input_text="Check CLI override over env cap",
+    )
+    assert res_cli_override.returncode == 0, res_cli_override.stderr
+    assert "[TRUNCATED:" not in res_cli_override.stdout
+    assert reply_body in res_cli_override.stdout
+
+    # 3. Invalid CLI --max-inline-bytes still fails fast even when env var is valid.
+    res_bad_cli = run_cli(
+        ["start", "--max-inline-bytes", "0"],
+        env={**base_env, "CODEX_DELEGATE_MAX_INLINE_BYTES": "600"},
+        input_text="Invalid CLI cap",
+    )
+    assert res_bad_cli.returncode == 2
+    assert "--max-inline-bytes" in res_bad_cli.stderr
+
+    # 4. Invalid env var fails fast with exit code 2.
+    for bad_val in ("not-a-number", "0", "-10"):
+        res_bad_env = run_cli(
+            ["start"],
+            env={**base_env, "CODEX_DELEGATE_MAX_INLINE_BYTES": bad_val},
+            input_text=f"Invalid env cap {bad_val}",
+        )
+        assert res_bad_env.returncode == 2
+        assert "CODEX_DELEGATE_MAX_INLINE_BYTES" in res_bad_env.stderr
 

@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Dict, Iterable, List, NamedTuple, Optional, Set, Tuple
 
 # Python 3.9 standard library module allowlist for runtime/repo scripts.
-# Excludes modules added in Python 3.10+ (e.g. tomllib) so CI stays green on Python 3.9.
+# Excludes modules added in Python 3.10+ by default so CI stays green on Python 3.9.
 PY39_STDLIB_MODULES: frozenset[str] = frozenset(
     {
         "__future__",
@@ -104,6 +104,9 @@ PY39_STDLIB_MODULES: frozenset[str] = frozenset(
         "zlib",
     }
 )
+
+# Optional Python 3.11+ stdlib modules allowed only inside try/except ImportError guards.
+OPTIONAL_PY311_STDLIB_MODULES: frozenset[str] = frozenset({"tomllib"})
 
 # All 18 non-canonical synonyms mapped to their canonical domain term.
 BANNED_DOMAIN_SYNONYMS: Dict[str, str] = {
@@ -191,6 +194,41 @@ def _load_module(path: Path, module_name: str):
     return mod
 
 
+def _catches_import_error(try_node: ast.Try) -> bool:
+    for handler in try_node.handlers:
+        if handler.type is None:
+            return True
+        if isinstance(handler.type, ast.Name) and handler.type.id in {"ImportError", "ModuleNotFoundError"}:
+            return True
+        if isinstance(handler.type, ast.Tuple) and any(
+            isinstance(elt, ast.Name) and elt.id in {"ImportError", "ModuleNotFoundError"}
+            for elt in handler.type.elts
+        ):
+            return True
+    return False
+
+
+def _iter_try_body_imports(stmts: Iterable[ast.stmt]) -> Iterable[ast.AST]:
+    for stmt in stmts:
+        if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+            yield stmt
+        elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        else:
+            for child in ast.iter_child_nodes(stmt):
+                if isinstance(child, ast.stmt):
+                    yield from _iter_try_body_imports([child])
+
+
+def _collect_guarded_import_node_ids(tree: ast.AST) -> Set[int]:
+    guarded: Set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Try) and _catches_import_error(node):
+            for imp in _iter_try_body_imports(node.body):
+                guarded.add(id(imp))
+    return guarded
+
+
 def check_python_scripts(repo_root: Path) -> List[Violation]:
     violations: List[Violation] = []
     script_paths = sorted(
@@ -219,11 +257,15 @@ def check_python_scripts(repo_root: Path) -> List[Violation]:
             )
             continue
 
+        guarded_import_ids = _collect_guarded_import_node_ids(tree)
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
+                is_guarded = id(node) in guarded_import_ids
                 for alias in node.names:
                     root_mod = alias.name.split(".")[0]
-                    if root_mod not in PY39_STDLIB_MODULES:
+                    if root_mod not in PY39_STDLIB_MODULES and not (
+                        is_guarded and root_mod in OPTIONAL_PY311_STDLIB_MODULES
+                    ):
                         violations.append(
                             Violation(
                                 "py39-stdlib-only",
@@ -233,8 +275,11 @@ def check_python_scripts(repo_root: Path) -> List[Violation]:
                             )
                         )
             elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
+                is_guarded = id(node) in guarded_import_ids
                 root_mod = node.module.split(".")[0]
-                if root_mod not in PY39_STDLIB_MODULES:
+                if root_mod not in PY39_STDLIB_MODULES and not (
+                    is_guarded and root_mod in OPTIONAL_PY311_STDLIB_MODULES
+                ):
                     violations.append(
                         Violation(
                             "py39-stdlib-only",

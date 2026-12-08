@@ -190,7 +190,7 @@ cd antigravity-codex-plugin
 
 `--timeout <秒数>` 限制总运行时长。`--idle-timeout <秒数>` 在 stdout、stderr 均无新字节且本线程的 rollout 文件无新增内容时计空闲时间。两者都接受有限正数，默认关闭。超时退出码为 `124`，`runs --json` 显示原因 `wall` 或 `idle`。取消优先于超时。
 
-`CODEX_DELEGATE_MAX_SANDBOX` 接受 `read-only` 或 `workspace-write`。设为 `read-only` 时拒绝 `--write`、`--in-place` 和 `--add-dir`，只读续接仍可复用已有 Worktree。取消设置该变量即可移除上限。配错时可用 `status` 查看，也可继续使用 `runs`、`cancel` 和 `cleanup`。
+`CODEX_DELEGATE_MAX_SANDBOX` 接受 `read-only` 或 `workspace-write`。设为 `read-only` 时拒绝 `--write`、`--in-place` 和 `--add-dir`，只读续接仍可复用已有 Worktree。取消设置该变量即可移除上限。配错时可用 `status` 查看，也可继续使用 `runs`、`cancel` 和 `cleanup`。`CODEX_DELEGATE_MAX_INLINE_BYTES` 设置默认内联回复字节上限（`--max-inline-bytes` 优先；默认 `8192`，必须为正整数）。
 
 `status` 离线读取 `$CODEX_HOME/models_cache.json`，在 `model_catalog` 中显示可见模型及其能力。`CODEX_HOME` 默认为 `~/.codex`。缓存不可用时，目录会显示配置中的模型（如有）和降级原因。运行器在子进程环境中清除继承的 `CODEX_THREAD_ID` 和 `CODEX_SESSION_ID`，并设置 `NO_COLOR=1`。
 

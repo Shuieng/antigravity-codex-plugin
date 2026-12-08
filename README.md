@@ -190,7 +190,7 @@ All five execution commands accept `--reasoning-effort` (`none`, `minimal`, `low
 
 `--timeout <seconds>` caps total runtime. `--idle-timeout <seconds>` stops a run after a period without stdout or stderr bytes or growth in its own rollout file. Both accept finite positive seconds and are disabled by default. Timeout exits with code `124`, and `runs --json` displays the `wall` or `idle` reason. Cancellation takes precedence.
 
-`CODEX_DELEGATE_MAX_SANDBOX` accepts `read-only` or `workspace-write`. The read-only ceiling rejects `--write`, `--in-place`, and `--add-dir` and allows read-only replies to reuse an existing worktree. Set no ceiling by unsetting the variable. `status` reports invalid values, and `runs`, `cancel`, and `cleanup` remain usable.
+`CODEX_DELEGATE_MAX_SANDBOX` accepts `read-only` or `workspace-write`. The read-only ceiling rejects `--write`, `--in-place`, and `--add-dir` and allows read-only replies to reuse an existing worktree. Set no ceiling by unsetting the variable. `status` reports invalid values, and `runs`, `cancel`, and `cleanup` remain usable. `CODEX_DELEGATE_MAX_INLINE_BYTES` sets the default inline response byte limit (`--max-inline-bytes` takes precedence; default `8192`, must be a positive integer).
 
 `status` reads `$CODEX_HOME/models_cache.json` offline and shows visible models and their capabilities under `model_catalog`. `CODEX_HOME` defaults to `~/.codex`. If the cache is unavailable, the catalog reports the configured model when present and explains the fallback. The runner removes inherited `CODEX_THREAD_ID` and `CODEX_SESSION_ID` and sets `NO_COLOR=1` in the child environment.
 

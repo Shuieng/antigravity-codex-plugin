@@ -6,7 +6,7 @@ from __future__ import annotations
 import argparse
 import codecs
 import contextlib
-from datetime import datetime, timezone
+from datetime import date, datetime, time as dt_time, timezone
 try:
     import fcntl
 except ImportError:  # pragma: no cover - non-POSIX fallback
@@ -26,6 +26,10 @@ import subprocess
 import sys
 import threading
 import time
+try:
+    import tomllib
+except ImportError:  # pragma: no cover - Python < 3.11 fallback
+    tomllib = None  # type: ignore[assignment]
 import traceback
 from typing import Any, Callable, Dict, Iterable, List, Literal, Optional, Tuple
 import urllib.parse
@@ -728,6 +732,93 @@ def _parse_toml_top_level_key(line: str) -> Optional[Tuple[str, str]]:
     return (m.group(1), m.group(2).strip()) if m else None
 
 
+def _json_safe_toml_value(val: Any) -> Any:
+    if isinstance(val, (datetime, date, dt_time)):
+        return val.isoformat()
+    if isinstance(val, float) and not math.isfinite(val):
+        return str(val)
+    if isinstance(val, list):
+        return [_json_safe_toml_value(item) for item in val]
+    if isinstance(val, dict):
+        return {str(k): _json_safe_toml_value(v) for k, v in val.items()}
+    return val
+
+
+def _is_toml_table_value(val: Any) -> bool:
+    if isinstance(val, dict):
+        return True
+    if isinstance(val, list):
+        return any(_is_toml_table_value(item) for item in val)
+    return False
+
+
+def _toml_bracket_delta(line: str) -> int:
+    """Count net square-bracket depth outside quotes and comments for fallback scanning."""
+    depth = 0
+    in_quote: Optional[str] = None
+    escaped = False
+    for ch in line:
+        if in_quote is not None:
+            if escaped:
+                escaped = False
+            elif in_quote == '"' and ch == "\\":
+                escaped = True
+            elif ch == in_quote:
+                in_quote = None
+            continue
+        if ch == "#":
+            break
+        if ch in ('"', "'"):
+            in_quote = ch
+        elif ch == "[":
+            depth += 1
+        elif ch == "]":
+            depth -= 1
+    return depth
+
+
+def _parse_toml_top_level_fallback(raw_text: str) -> Dict[str, Any]:
+    top_level: Dict[str, Any] = {}
+    multiline_delim: Optional[str] = None
+    array_depth = 0
+    for raw_line in raw_text.splitlines():
+        if multiline_delim is not None:
+            close_idx = _find_toml_multiline_close(raw_line, 0, multiline_delim)
+            if close_idx != -1:
+                multiline_delim = None
+            continue
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if array_depth > 0:
+            array_depth = max(0, array_depth + _toml_bracket_delta(line))
+            continue
+        if line.startswith("["):
+            break
+        parsed_pair = _parse_toml_top_level_key(line)
+        if parsed_pair is None:
+            continue
+        key, rhs = parsed_pair
+        if rhs.startswith('"""') or rhs.startswith("'''"):
+            delim = rhs[:3]
+            close_idx = _find_toml_multiline_close(rhs, 3, delim)
+            if close_idx == -1:
+                multiline_delim = delim
+                continue
+            raw_content = rhs[3:close_idx]
+            val = _decode_toml_basic_escapes(raw_content) if delim == '"""' else raw_content
+            if val is not None:
+                top_level[key] = val
+            continue
+        if rhs.startswith("["):
+            array_depth = max(0, _toml_bracket_delta(rhs))
+            continue
+        val = parse_toml_scalar(rhs)
+        if val is not None:
+            top_level[key] = val
+    return top_level
+
+
 def read_codex_config_defaults(home: Path) -> Dict[str, Any]:
     cfg_path = resolve_codex_home(home) / "config.toml"
     top_level: Dict[str, Any] = {}
@@ -735,36 +826,20 @@ def read_codex_config_defaults(home: Path) -> Dict[str, Any]:
 
     if exists:
         try:
-            multiline_delim: Optional[str] = None
-            for raw_line in cfg_path.read_text(encoding="utf-8", errors="replace").splitlines():
-                if multiline_delim is not None:
-                    close_idx = _find_toml_multiline_close(raw_line, 0, multiline_delim)
-                    if close_idx != -1:
-                        multiline_delim = None
-                    continue
-                line = raw_line.strip()
-                if not line or line.startswith("#"):
-                    continue
-                if line.startswith("["):
-                    break
-                parsed_pair = _parse_toml_top_level_key(line)
-                if parsed_pair is None:
-                    continue
-                key, rhs = parsed_pair
-                if rhs.startswith('"""') or rhs.startswith("'''"):
-                    delim = rhs[:3]
-                    close_idx = _find_toml_multiline_close(rhs, 3, delim)
-                    if close_idx == -1:
-                        multiline_delim = delim
-                        continue
-                    raw_content = rhs[3:close_idx]
-                    val = _decode_toml_basic_escapes(raw_content) if delim == '"""' else raw_content
-                    if val is not None:
-                        top_level[key] = val
-                    continue
-                val = parse_toml_scalar(rhs)
-                if val is not None:
-                    top_level[key] = val
+            raw_text = cfg_path.read_text(encoding="utf-8", errors="replace")
+            parsed_with_tomllib = False
+            if tomllib is not None:
+                try:
+                    doc = tomllib.loads(raw_text)
+                    if isinstance(doc, dict):
+                        for key, val in doc.items():
+                            if not _is_toml_table_value(val):
+                                top_level[key] = _json_safe_toml_value(val)
+                        parsed_with_tomllib = True
+                except ValueError:
+                    parsed_with_tomllib = False
+            if not parsed_with_tomllib:
+                top_level = _parse_toml_top_level_fallback(raw_text)
         except OSError:
             pass
 
@@ -882,6 +957,7 @@ def open_regular_file(path: Path) -> Tuple[int, os.stat_result]:
 
 
 MAX_SANDBOX_ENV = "CODEX_DELEGATE_MAX_SANDBOX"
+MAX_INLINE_BYTES_ENV = "CODEX_DELEGATE_MAX_INLINE_BYTES"
 
 
 def parse_max_sandbox_ceiling(env: Optional[Dict[str, str]] = None) -> Optional[str]:
@@ -904,6 +980,23 @@ def enforce_sandbox_ceiling(
             raise ValueError(f"{flag} exceeds the {MAX_SANDBOX_ENV}=read-only ceiling.")
     if sandbox_mode == "workspace-write":
         raise ValueError(f"workspace-write exceeds the {MAX_SANDBOX_ENV}=read-only ceiling.")
+
+
+def resolve_max_inline_bytes(cli_value: Optional[int]) -> int:
+    if cli_value is not None:
+        if cli_value <= 0:
+            raise ValueError("--max-inline-bytes must be > 0.")
+        return cli_value
+    env_raw = os.environ.get(MAX_INLINE_BYTES_ENV, "").strip()
+    if env_raw:
+        try:
+            parsed = int(env_raw)
+        except ValueError as exc:
+            raise ValueError(f"{MAX_INLINE_BYTES_ENV} must be a positive integer (> 0).") from exc
+        if parsed <= 0:
+            raise ValueError(f"{MAX_INLINE_BYTES_ENV} must be a positive integer (> 0).")
+        return parsed
+    return DEFAULT_MAX_INLINE_BYTES
 
 
 def resolve_cache_dir(cli_cache_dir: Optional[str], home: Path) -> Path:
@@ -2919,9 +3012,10 @@ def execute_codex_run(args: argparse.Namespace) -> int:
         redact.write_stderr(f"Error: {exc}\n")
         return 2
 
-    max_inline_bytes = getattr(args, "max_inline_bytes", DEFAULT_MAX_INLINE_BYTES)
-    if max_inline_bytes <= 0:
-        redact.write_stderr("Error: --max-inline-bytes must be > 0.\n")
+    try:
+        max_inline_bytes = resolve_max_inline_bytes(getattr(args, "max_inline_bytes", None))
+    except ValueError as exc:
+        redact.write_stderr(f"Error: {exc}\n")
         return 2
 
     timeout_seconds = getattr(args, "timeout", None)
@@ -4340,7 +4434,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--max-inline-bytes",
         type=int,
         default=argparse.SUPPRESS,
-        help="Maximum response bytes returned inline before head/tail truncation (default: 8192).",
+        help="Maximum response bytes returned inline before head/tail truncation (default: $CODEX_DELEGATE_MAX_INLINE_BYTES or 8192).",
     )
 
     parser = DelegateArgumentParser(
@@ -4348,10 +4442,11 @@ def build_parser() -> argparse.ArgumentParser:
         description="Zero-dependency Delegation Runner CLI for Codex Thread execution.",
         epilog=(
             "Environment & Artifacts:\n"
-            "  CODEX_DELEGATE_MAX_SANDBOX  Optional ceiling: 'read-only' (blocks --write/--in-place/--add-dir) or 'workspace-write'.\n"
-            "  CODEX_HOME                  Codex config/models_cache.json dir (default: ~/.codex). macOS falls back to Codex.app.\n"
-            "  Child env / timeouts        Strips CODEX_THREAD_ID & CODEX_SESSION_ID, sets NO_COLOR=1 & CODEX_DELEGATE_DEPTH (blocks recursive calls); timeouts exit 124 (wall|idle).\n"
-            "  Artifacts                   Handoff via proxy-masked last_message.md, stderr.log, meta.json; keep events.jsonl & prompt.txt local."
+            "  CODEX_DELEGATE_MAX_SANDBOX       Optional ceiling: 'read-only' (blocks --write/--in-place/--add-dir) or 'workspace-write'.\n"
+            "  CODEX_DELEGATE_MAX_INLINE_BYTES  Optional positive-integer default for --max-inline-bytes (default: 8192).\n"
+            "  CODEX_HOME                       Codex config/models_cache.json dir (default: ~/.codex). macOS falls back to Codex.app.\n"
+            "  Child env / timeouts             Strips CODEX_THREAD_ID & CODEX_SESSION_ID, sets NO_COLOR=1 & CODEX_DELEGATE_DEPTH (blocks recursive calls); timeouts exit 124 (wall|idle).\n"
+            "  Artifacts                        Handoff via proxy-masked last_message.md, stderr.log, meta.json; keep events.jsonl & prompt.txt local."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         parents=[common],

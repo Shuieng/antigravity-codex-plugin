@@ -62,6 +62,66 @@ def test_check_repo_catches_py39_syntax_and_third_party_imports(tmp_path: Path) 
     assert any("requests" in m for m in imp_msgs)
 
 
+def test_check_repo_allows_only_guarded_optional_py311_stdlib(tmp_path: Path) -> None:
+    checker = _load_checker()
+    scripts_dir = tmp_path / "scripts"
+    scripts_dir.mkdir(parents=True)
+
+    good = scripts_dir / "good_optional.py"
+    good.write_text(
+        "#!/usr/bin/env python3\n"
+        "try:\n"
+        "    import tomllib\n"
+        "except ImportError:\n"
+        "    tomllib = None\n",
+        encoding="utf-8",
+    )
+    good.chmod(0o755)
+    assert checker.check_python_scripts(tmp_path) == []
+
+    bad_third_party = scripts_dir / "bad_guarded_third_party.py"
+    bad_third_party.write_text(
+        "#!/usr/bin/env python3\n"
+        "try:\n"
+        "    import requests\n"
+        "except ImportError:\n"
+        "    requests = None\n",
+        encoding="utf-8",
+    )
+    bad_third_party.chmod(0o755)
+
+    bad_wrong_exc = scripts_dir / "bad_wrong_exc.py"
+    bad_wrong_exc.write_text(
+        "#!/usr/bin/env python3\n"
+        "try:\n"
+        "    import tomllib\n"
+        "except ValueError:\n"
+        "    tomllib = None\n",
+        encoding="utf-8",
+    )
+    bad_wrong_exc.chmod(0o755)
+
+    bad_nested_fn = scripts_dir / "bad_nested_fn.py"
+    bad_nested_fn.write_text(
+        "#!/usr/bin/env python3\n"
+        "try:\n"
+        "    def load():\n"
+        "        import tomllib\n"
+        "        return tomllib\n"
+        "except ImportError:\n"
+        "    pass\n",
+        encoding="utf-8",
+    )
+    bad_nested_fn.chmod(0o755)
+
+    violations = checker.check_python_scripts(tmp_path)
+    violated_files = {v.path for v in violations if v.rule == "py39-stdlib-only"}
+    assert "scripts/good_optional.py" not in violated_files
+    assert "scripts/bad_guarded_third_party.py" in violated_files
+    assert "scripts/bad_wrong_exc.py" in violated_files
+    assert "scripts/bad_nested_fn.py" in violated_files
+
+
 def test_check_repo_catches_all_banned_domain_synonyms_and_personal_paths(tmp_path: Path) -> None:
     checker = _load_checker()
     doc = tmp_path / "notes.md"
